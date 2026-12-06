@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>职航 · 隔离演示工作台</title>
+  <title>职航 Zhihang · AI 求职决策与执行工作台</title>
   <link rel="stylesheet" href="/demo.css">
   <script src="/demo.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
     <a class="brand" href="/"><span class="brand-icon">航</span><span>职航<small>求职决策工作台</small></span></a>
-    <div class="session-label">12 月 12 日 · 面试演示</div>
+    <div class="session-label">决策引擎 · 交互沙箱</div>
     <nav aria-label="工作台视图">
       <button data-tab="opportunities" aria-selected="true"><span>01</span> 候选与评分</button>
       <button data-tab="gaps" aria-selected="false"><span>02</span> 技能缺口与投入</button>
@@ -18,12 +18,11 @@
       <button data-tab="materials" aria-selected="false"><span>04</span> 简历与材料版本</button>
       <button data-tab="facts" aria-selected="false"><span>05</span> 个人事实与引用</button>
     </nav>
-    <div class="sidebar-foot"><span class="dot"></span> 仅在本机运行<p>合成岗位 · 合成人物<br>本地草稿，非平台发送</p><a href="/docs">本地 API 文档 ↗</a></div>
+    <div class="sidebar-foot"><span class="dot"></span> 交互沙箱<p>核心评分 · 触发器护栏 · 幂等演练</p><a href="/workbench">原工作台 ↗</a><a href="/conversations">收件记录 ↗</a></div>
   </aside>
   <main>
-    <header><div class="eyebrow">ZHIHANG / 离线合成数据</div><div class="pill">演示时钟 <strong>20:30</strong> · UTC+8</div></header>
-    <section class="intro"><div><h1>每个机会，都能解释。</h1><p>从岗位评分到事实引用，再到来信分流与材料版本。</p></div><span class="demo-stamp">演示数据</span></section>
-    <div class="boundary"><span class="dot"></span> 全部企业、联系人和经历均为合成样本。只读写本地演示数据。</div>
+    <header><div class="eyebrow">ZHIHANG / DECISION WORKBENCH</div><div class="pill">场景时钟 <strong>20:30</strong> · UTC+8</div></header>
+    <section class="intro"><div><h1>每个机会，都能解释。</h1><p>从岗位评分到事实引用，再到来信分流与材料版本。</p></div><span class="demo-stamp">Sandbox</span></section>
     <section class="metrics" id="metrics" aria-label="工作台概览"></section>
     <section class="actions" aria-label="一键演示">
       <div class="section-kicker">体验核心闭环<span>固定消息 ID，重复点击验证幂等</span></div>
@@ -32,14 +31,14 @@
         <button data-scenario="interview"><span class="action-number">2</span><span><strong>HR 约面 · 转入待办</strong><small>约面与承诺交由本人确认</small></span><span class="arrow">↗</span></button>
         <button id="fact-change"><span class="action-number">3</span><span><strong>修改事实 · 重算草稿</strong><small>草稿版本更新，已发内容保持不变</small></span><span class="arrow">↗</span></button>
       </div>
-      <div id="action-result" role="status" aria-live="polite">点击任一场景即可开始。启动后不会自动发送消息。</div>
+      <div id="action-result" role="status" aria-live="polite">选择一个场景，查看判断依据与处理结果。</div>
     </section>
     <section id="opportunities" class="view" aria-label="候选与评分"></section>
     <section id="gaps" class="view" hidden aria-label="技能缺口"></section>
     <section id="inbox" class="view" hidden aria-label="来信与待办"></section>
     <section id="materials" class="view" hidden aria-label="材料版本"></section>
     <section id="facts" class="view" hidden aria-label="事实与引用"></section>
-    <footer><span id="database-label">正在读取隔离演示库…</span><span>合成标签直接输入真实评分引擎 · 不调用模型</span></footer>
+    <footer><span id="database-label">沙箱演示环境 · 合成数据运行真实评分引擎与数据库约束</span></footer>
   </main>
 </body>
 </html>
