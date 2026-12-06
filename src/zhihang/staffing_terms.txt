@@ -1,0 +1,2 @@
+# Synthetic blocklist used only for the offline demonstration.
+=示例外包服务公司（虚构）
