@@ -1,5 +1,10 @@
 # 职航 Zhihang
 
+**[打开在线工作台 Demo →](https://zhihang.suiying.us/)** · 158 个合成岗位，可操作资格筛选、事实引用、草稿更新和人工待办。
+
+[![Offline tests: 16/16, 2026-12-06](https://img.shields.io/badge/offline_tests-16%2F16_%7C_2026--12--06-2f6f4e)](docs/validation.md)
+[![HTTP smoke: 1/1, 2026-12-06](https://img.shields.io/badge/HTTP_smoke-1%2F1_%7C_2026--12--06-2f6f4e)](docs/validation.md)
+
 **岗位筛选、事实引用和材料版本管理的独立离线演示。** 用合成岗位展示从资格过滤、可解释评分到来信分流、草稿更新的业务闭环。
 
 技术栈：Python 3.12 · FastAPI · SQLite WAL · Pydantic · 原生 JavaScript。
