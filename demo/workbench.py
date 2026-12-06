@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from zhihang.db import get_runtime_state, jdump, jload, set_runtime_state, transaction
 from zhihang.engine import ZhihangEngine, personal_fact_presentation
+from zhihang.retrieval import ensure_retrieval_schema, execute_readonly_sql, search_jobs, verify_citation
 
 from .seed_demo_db import DEMO_MARKER, hr_snapshot, verify_sent_immutable
 
 
+class SearchDemoRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=80)
+    mode: Literal["hybrid", "fts_only"] = "hybrid"
+    limit: int = Field(default=10, ge=1, le=50)
+    compare: bool = False
+
+
+class SqlDemoRequest(BaseModel):
+    sql: str = Field(..., min_length=1, max_length=2000)
+    max_rows: int = Field(default=200, ge=1, le=200)
+
+
 def install_demo_routes(app: FastAPI, engine: ZhihangEngine, db_path: Path) -> None:
     conn = engine.conn
+    ensure_retrieval_schema(conn)
 
     def manifest() -> dict[str, Any]:
         return jload(get_runtime_state(conn, DEMO_MARKER), {})
@@ -100,3 +115,27 @@ def install_demo_routes(app: FastAPI, engine: ZhihangEngine, db_path: Path) -> N
         with transaction(conn):
             set_runtime_state(conn, "demo_last_fact_change", jdump(response), engine.now_iso())
         return response
+
+    @app.post("/api/demo/search")
+    def demo_search(body: SearchDemoRequest):
+        result = search_jobs(conn, body.query, mode=body.mode, limit=body.limit)
+        if body.compare:
+            other_mode: Literal["hybrid", "fts_only"] = "fts_only" if body.mode == "hybrid" else "hybrid"
+            result["comparison"] = search_jobs(conn, body.query, mode=other_mode, limit=body.limit)
+        tamper_probe = None
+        if result["hits"]:
+            first = result["hits"][0]
+            row = conn.execute(
+                "SELECT title, job_description FROM opportunities WHERE opp_id=?",
+                (first["opp_id"],),
+            ).fetchone()
+            if row is not None:
+                source = row["job_description"] if first["anchor_field"] == "job_description" else row["title"]
+                bad = verify_citation(source, first["start_offset"], first["end_offset"], "0" * 64)
+                tamper_probe = {"rejected": not bad["verified"], "reason": bad["reason"]}
+        result["tamper_check"] = tamper_probe
+        return result
+
+    @app.post("/api/demo/sql")
+    def demo_sql(body: SqlDemoRequest):
+        return execute_readonly_sql(conn, body.sql, max_rows=body.max_rows)

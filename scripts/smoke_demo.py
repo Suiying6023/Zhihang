@@ -60,7 +60,12 @@ def main():
             assert state["counts"]["open_attentions"] == 1
             assert state["counts"]["platform_sends"] == 0
             assert state["sent_unchanged"]
-            print("CLI HTTP smoke: PASS; 158 synthetic jobs; 1 reply draft; 1 attention; 0 sends")
+            search = json.loads(request("/api/demo/search", {"query": "重排", "mode": "hybrid", "compare": True}))
+            assert search["total_hits"] >= 3 and search["comparison"]["total_hits"] == 0
+            sql_ok = json.loads(request("/api/demo/sql", {"sql": "SELECT city, COUNT(*) FROM v_active_opportunities GROUP BY city"}))
+            sql_bad = json.loads(request("/api/demo/sql", {"sql": "DELETE FROM opportunities"}))
+            assert sql_ok["allowed"] and not sql_bad["allowed"]
+            print("CLI HTTP smoke: PASS; 158 synthetic jobs; 1 reply draft; 1 attention; 0 sends; sandbox verified")
         finally:
             process.terminate()
             process.wait(timeout=10)

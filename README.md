@@ -4,7 +4,7 @@
 
 **[🚀 在线体验工作台 Demo →](https://zhihang.suiying.us/)**
 
-[![Tests: 16/16](https://img.shields.io/badge/tests-16%2F16_passed-2f6f4e)](docs/validation.md)
+[![Tests: 22/22](https://img.shields.io/badge/tests-22%2F22_passed-2f6f4e)](docs/validation.md)
 [![HTTP Smoke: Passed](https://img.shields.io/badge/HTTP_smoke-passed-2f6f4e)](docs/validation.md)
 [![Python: 3.12](https://img.shields.io/badge/Python-3.12-3776ab)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4b5563)](LICENSE)
@@ -69,7 +69,7 @@ flowchart TB
 | P9 实质判定精度 | 排除 `unstated` 后的 431 项明确输出 | **99.07%（427/431）** | [evidence.md](docs/evidence.md) |
 | 混合检索消融 | 关键词检索：纯 FTS5 vs FTS5 + 短词 `LIKE` | Hit@5 **66.7% → 100%**（双字词 **0/4 → 4/4**） | [evidence.md](docs/evidence.md) |
 | 检索查询延迟 | 12 次检索算术平均耗时 | FTS5 **12.36 ms** / 混合 **16.12 ms** | [evidence.md](docs/evidence.md) |
-| 核心引擎与工作台 | `unittest` 离线测试 + CLI/HTTP 端到端冒烟 | **16/16 测试全通** · **1/1 HTTP 冒烟通过** | [validation.md](docs/validation.md) |
+| 核心引擎与工作台 | `unittest` 离线测试 + CLI/HTTP 端到端冒烟 | **22/22 测试全通** · **1/1 HTTP 冒烟通过** | [validation.md](docs/validation.md) |
 
 ---
 
@@ -96,7 +96,7 @@ python -X utf8 -B scripts/smoke_demo.py
 
 ## 仓库结构
 
-- `src/zhihang/`：核心业务层（`db.py` 触发器与 Schema、`scorer.py` 准入与评分、`engine.py` 事实与队列、`conversations.py` 来信闭环、`forger.py` 缺口聚合、`web.py` FastAPI 服务）
+- `src/zhihang/`：核心业务层（`db.py` 触发器与 Schema、`scorer.py` 准入与评分、`engine.py` 事实与队列、`retrieval.py` FTS5 混合检索与 `sqlglot` AST 只读 SQL 沙箱、`conversations.py` 来信闭环、`forger.py` 缺口聚合、`web.py` FastAPI 服务）
 - `demo/`：中文交互工作台前端、启动入口与沙箱数据构建脚本
 - `docs/`：[证据摘要](docs/evidence.md) · [验证记录](docs/validation.md) · [演进脉络](docs/provenance.md)
 - `tests/` & `scripts/`：核心单元测试与自动化 HTTP 冒烟脚本

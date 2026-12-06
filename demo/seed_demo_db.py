@@ -16,6 +16,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 from zhihang.adapters import FakeMessageChannel, FakeClock
 from zhihang.db import init_db, jdump, jload, set_runtime_state, transaction
 from zhihang.engine import ZhihangEngine
+from zhihang.retrieval import ensure_retrieval_schema
 
 DEFAULT_DEMO_DB = PROJECT_ROOT / "runtime" / "demo.sqlite3"
 DEMO_TIME = "2026-12-12T20:30:00+08:00"
@@ -102,19 +103,24 @@ def synthetic_jobs() -> list[dict[str, Any]]:
             "p9_labels": dict(labels), **changes,
         }
 
-    jobs = [job("top-agent", "示例星舟科技"),
-            job("top-audit", "示例澄川数智", title="RAG 企业知识库开发工程师", city="深圳")]
-    jobs.extend(job(f"zz-matched-{i:03}", f"示例企业{i:03}") for i in range(150))
+    jobs = [job("top-agent", "示例星舟科技",
+                job_description="面向2026届：使用 Python、FastAPI、SQL 和 LangGraph 构建 Agent 与 RAG 应用，保障队列幂等与可观测性，双休。"),
+            job("top-audit", "示例澄川数智", title="RAG 企业知识库开发工程师", city="深圳",
+                job_description="面向2026届：使用 Python、FastAPI、SQL 和 LangGraph 构建企业知识库 RAG 与轻量化微调评测，保障接口幂等，双休。")]
+    cities = ("杭州", "杭州", "上海", "深圳", "杭州")
+    jobs.extend(job(f"zz-matched-{i:03}", f"示例企业{i:03}", city=cities[i % len(cities)]) for i in range(150))
     jobs.extend([
         job("risk-workshop", "示例小微工作室", founded_date="2026-06-01", registered_capital_wan=50.0),
         job("risk-messy", "示例多职科技", p9_labels={**labels, "stage": "unstated"},
             job_description="使用 Python、FastAPI、SQL、LangGraph 开发 Agent 与 RAG，同时负责前端、后端、产品经理与新媒体运营。"),
-        job("gap-cuda", "示例算力研究", title="C++ / CUDA 推理算子工程师",
-            job_description="C++、CUDA 内核与 TensorRT 算子优化，欢迎2026届，双休。",
+        job("gap-cuda", "示例算力研究", title="C++ / CUDA 推理算子工程师", city="北京",
+            job_description="C++、CUDA 内核、TensorRT 算子优化与模型微调推理加速，欢迎2026届，双休。",
             p9_labels={**labels, "role": "algorithm"}),
     ])
-    for key, company in (("knowledge", "示例知序科技"), ("search", "示例云帆检索"), ("service", "示例青禾服务")):
-        jobs.append(job("gap-rerank-" + key, company, title="RAG / Rerank 应用工程师",
+    for key, company, city in (("knowledge", "示例知序科技", "上海"),
+                               ("search", "示例云帆检索", "北京"),
+                               ("service", "示例青禾服务", "深圳")):
+        jobs.append(job("gap-rerank-" + key, company, title="RAG / Rerank 应用工程师", city=city,
                         job_description="使用 Python、RAG、Agent 与 Rerank 语义重排优化知识检索，双休。"))
     return jobs
 
@@ -166,6 +172,7 @@ def seed_demo_db(db_path: Path | str = DEFAULT_DEMO_DB, *, reset: bool = False) 
         engine.add_personal_fact(fact_id="demo-fact-arrival", predicate="到岗时间",
             value="可以在收到录用通知后两周内到岗", source_ref="demo:synthetic-person")
         ranking = engine.ingest_and_rank_jobs(synthetic_jobs())
+        ensure_retrieval_schema(conn, rebuild=True)
         opp_id = conn.execute("SELECT opp_id FROM opportunities WHERE canonical_id=?", (MAIN_CANONICAL_ID,)).fetchone()[0]
         sent = engine.generate_tailored_material(opp_id, kind="resume_bullets")
         engine.mark_material_sent(sent["material_id"])
