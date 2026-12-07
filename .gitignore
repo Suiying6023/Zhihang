@@ -1,24 +1,37 @@
-runtime/
-.venv/
+# Python
 __pycache__/
 *.py[cod]
+*$py.class
+.venv/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 *.egg-info/
-.env
-.env.*
-*credentials*
-*.pem
-*.key
-*.pfx
-*.log
-*.db
-*.db-*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
-node_modules/
-private/
-local/
 dist/
 build/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Frontend (managed separately)
+node_modules/
+*.tsbuildinfo
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local instructions and runtime data
+AGENTS.md
+*.db
+*.db-*
+*.sqlite*
+*.log
+logs/
+runtime/
+tmp/
+temp/
