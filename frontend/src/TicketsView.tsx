@@ -1,13 +1,9 @@
 /** 展示委托列表、执行轨迹与事件因果链，管理自主级别和人工接管。 */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Ban,
   BellRing,
-  Bot,
   Cpu,
   Database,
-  Hand,
-  Send,
   Zap,
   Radio,
   Building2,
@@ -16,25 +12,28 @@ import {
   Timer,
   Layers,
   Gauge,
-  Loader2,
+  Search,
+  Send,
 } from 'lucide-react'
 import { api } from './api'
-import type { Notice } from './DemoBar'
+import { JobPoolView } from './JobPoolView'
+import { TicketActions, TicketControl } from './TicketOperations'
+import { TaskStatus, useProcessing } from './Processing'
 import type {
   ActivationRow,
-  Autonomy,
   AttentionRow,
-  Control,
   EventRow,
+  Notice,
   OutboxRow,
+  OutboxStatus,
   Subscription,
-  TicketControlPatch,
   TicketDetail,
+  TicketMessage,
   TicketSummary,
+  Role,
 } from './types'
 import {
   ATTENTION_LABEL,
-  AUTONOMY_HINT,
   KIND_LABEL,
   Mono,
   OutboxBadge,
@@ -46,11 +45,27 @@ import {
   clock,
   cn,
   digest,
+  messageText,
   outboxNote,
+  parseTime,
   shortId,
+  stamp,
 } from './ui'
 
 const GROUP_ORDER = ['waiting', 'running', 'open', 'delivered', 'failed', 'cancelled']
+
+const POOL_LABEL: Record<string, string> = {
+  top150: '优先队列', top_150: '优先队列', gap_pool: '高潜缺口', rejected: '未过初筛',
+  eligible: '已过初筛', reserve_pool: '候补队列',
+}
+const SCORE_DIMS: [string, string, number][] = [
+  ['fresh_exp', '应届', 35],
+  ['tech_overlap', '技术', 30],
+  ['hr_active', '活跃', 20],
+  ['certainty', '条件', 15],
+]
+
+type TicketFilter = 'priority' | 'waiting' | 'all' | 'rejected'
 
 interface Props {
   tickets: TicketSummary[]
@@ -60,50 +75,124 @@ interface Props {
   tick: number
   onChanged: () => void
   onNotice: (tone: Notice['tone'], text: string) => void
+  canSync: boolean
+  role: Role
 }
 
-export function TicketsView({ tickets, loaded, selectedId, onSelect, tick, onChanged, onNotice }: Props) {
-  const groups = useMemo(() => {
-    const m = new Map<string, TicketSummary[]>()
-    for (const t of tickets) m.set(t.status, [...(m.get(t.status) ?? []), t])
-    return [...m.entries()].sort((a, b) => rank(a[0]) - rank(b[0]))
-  }, [tickets])
+export function TicketsView({ tickets, loaded, selectedId, onSelect, tick, onChanged, onNotice, canSync, role }: Props) {
+  const [query, setQuery] = useState('')
+  const [mode, setMode] = useState<'tickets' | 'pool'>('tickets')
+  const hasPriority = useMemo(() => tickets.some((t) => t.stage_a_passed === true || t.kind !== 'opportunity'), [tickets])
+  const [filter, setFilter] = useState<TicketFilter>(() => 'priority')
+  const effectiveFilter = filter === 'priority' && !hasPriority ? 'all' : filter
 
-  const activeId = selectedId && tickets.some((t) => t.id === selectedId) ? selectedId : (groups[0]?.[1][0]?.id ?? null)
+  const filtered = useMemo(() => {
+    const term = query.trim().toLocaleLowerCase()
+    return tickets
+      .filter((t) => {
+        if (term) {
+          const hay = `${t.title} ${t.city ?? ''} ${t.salary_text ?? ''}`.toLocaleLowerCase()
+          if (!hay.includes(term)) return false
+        }
+        if (effectiveFilter === 'priority') return t.stage_a_passed === true || t.kind !== 'opportunity'
+        if (effectiveFilter === 'waiting') return t.status === 'waiting' || t.open_attentions > 0
+        if (effectiveFilter === 'rejected') return t.stage_a_passed === false
+        return true
+      })
+      .sort((a, b) => {
+        if (a.open_attentions !== b.open_attentions) return b.open_attentions - a.open_attentions
+        const sa = a.stage_a_passed === true ? (a.rank_score ?? 0) : -1
+        const sb = b.stage_a_passed === true ? (b.rank_score ?? 0) : -1
+        if (sa !== sb) return sb - sa
+        return rank(a.status) - rank(b.status)
+      })
+  }, [tickets, query, effectiveFilter])
+
+  const counts = useMemo(() => ({
+    priority: tickets.filter((t) => t.stage_a_passed === true || t.kind !== 'opportunity').length,
+    waiting: tickets.filter((t) => t.status === 'waiting' || t.open_attentions > 0).length,
+    rejected: tickets.filter((t) => t.stage_a_passed === false).length,
+    all: tickets.length,
+  }), [tickets])
+
+  const activeId = selectedId ?? (filtered[0]?.id ?? null)
 
   return (
-    <div className="flex h-full min-h-0">
-      <section className="flex w-[340px] shrink-0 flex-col border-r border-line">
-        <div className="px-5 pt-8 pb-4">
-          <h1 className="text-[22px] font-semibold tracking-tight">委托驾驶舱</h1>
-          <p className="mt-1 text-dim">并行推进的委托与它们的激活轨迹。</p>
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 border-b border-line bg-panel px-4 pt-3 sm:px-6">
+        <button aria-pressed={mode === 'tickets'} onClick={() => setMode('tickets')} className={cn('min-h-10 border-b-2 px-3 pb-2 text-[12.5px]', mode === 'tickets' ? 'border-accent font-medium' : 'border-transparent text-dim')}>跟进中 ({tickets.length})</button>
+        <button aria-pressed={mode === 'pool'} onClick={() => setMode('pool')} className={cn('min-h-10 border-b-2 px-3 pb-2 text-[12.5px]', mode === 'pool' ? 'border-accent font-medium' : 'border-transparent text-dim')}>职港岗位池</button>
+      </div>
+      {mode === 'pool' ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <JobPoolView
+            canSync={canSync}
+            role={role}
+            onNotice={onNotice}
+            onChanged={onChanged}
+            onOpenTicket={(id) => { setMode('tickets'); onSelect(id) }}
+          />
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-6">
-          {loaded && tickets.length === 0 && (
-            <div className="mx-2 mt-4 rounded-xl border border-dashed border-line-strong px-4 py-10 text-center text-dim">
-              暂无委托
-              <div className="mt-1 text-[12px] text-mute">从顶部「初始化」开始</div>
+      ) : <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <section className="flex max-h-[34%] shrink-0 flex-col border-b border-line bg-panel/40 lg:max-h-none lg:w-[320px] lg:border-r lg:border-b-0">
+        <div className="border-b border-line px-4 pt-4 pb-3">
+          <div className="flex items-baseline justify-between">
+            <h1 className="text-[16px] font-semibold tracking-tight">岗位</h1>
+            <Mono className="text-mute">{filtered.length} / {tickets.length}</Mono>
+          </div>
+          <label className="mt-2.5 flex items-center gap-2 rounded-[2px] border border-line bg-bg px-2.5">
+            <Search className="size-3.5 shrink-0 text-mute" />
+            <input
+              aria-label="搜索岗位、城市或薪资"
+              placeholder="搜索岗位 / 城市 / 薪资"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="h-10 min-w-0 flex-1 bg-transparent text-[12.5px] placeholder:text-mute"
+            />
+          </label>
+          <div className="mt-2 flex flex-wrap gap-1 text-[11.5px]">
+            {([
+              ['priority', `优先 ${counts.priority}`],
+              ['waiting', `待拍板 ${counts.waiting}`],
+              ['all', `全部 ${counts.all}`],
+              ['rejected', `未过筛 ${counts.rejected}`],
+            ] as [TicketFilter, string][]).map(([id, label]) => (
+              <button
+                key={id}
+                aria-pressed={effectiveFilter === id}
+                onClick={() => setFilter(id)}
+                className={cn(
+                  'min-h-9 rounded-[2px] border px-2 py-1 transition-colors',
+                  effectiveFilter === id ? 'border-line-strong bg-raised font-medium text-fg' : 'border-transparent text-dim hover:text-fg',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+          {loaded && tickets.length === 0 ? (
+            <div className="mx-2 mt-4 rounded-[2px] border border-dashed border-line-strong px-4 py-10 text-center text-dim">
+              暂无岗位
+              <div className="mt-1 text-[12px] text-dim">可在资料库添加岗位描述或其他资料。</div>
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="px-4 py-8 text-center text-[12px] text-dim">当前筛选下没有岗位</div>
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              {filtered.map((t) => (
+                <TicketCard key={t.id} t={t} active={t.id === activeId} onClick={() => onSelect(t.id)} />
+              ))}
             </div>
           )}
-          {groups.map(([status, list]) => (
-            <div key={status} className="mb-4">
-              <div className="flex items-center justify-between px-2 pt-2 pb-1.5">
-                <StatusBadge status={status} />
-                <Mono className="text-mute">{list.length}</Mono>
-              </div>
-              <div className="flex flex-col gap-1">
-                {list.map((t) => (
-                  <TicketCard key={t.id} t={t} active={t.id === activeId} onClick={() => onSelect(t.id)} />
-                ))}
-              </div>
-            </div>
-          ))}
         </div>
       </section>
 
       <section className="min-w-0 flex-1 overflow-y-auto">
-        {activeId ? <TicketTrace id={activeId} tick={tick} onChanged={onChanged} onNotice={onNotice} /> : <Empty />}
+        {activeId && <TicketTrace key={activeId} id={activeId} tick={tick} onChanged={onChanged} onNotice={onNotice} role={role} />}
       </section>
+    </div>}
     </div>
   )
 }
@@ -114,51 +203,36 @@ const rank = (s: string) => {
 }
 
 function TicketCard({ t, active, onClick }: { t: TicketSummary; active: boolean; onClick: () => void }) {
+  const passed = t.stage_a_passed === true
   return (
     <button
       onClick={onClick}
       className={cn(
-        'rounded-xl border px-3.5 py-3 text-left transition-colors',
-        active ? 'border-line-strong bg-raised' : 'border-transparent hover:bg-raised/50',
+        'rounded-[2px] border-l-2 px-3 py-2.5 text-left transition-colors',
+        active ? 'border-accent bg-raised text-fg' : 'border-transparent hover:bg-raised/50',
       )}
     >
       <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1 text-[13px] leading-snug font-medium">{t.title}</div>
+        <div className="min-w-0 flex-1 truncate text-[12.5px] leading-snug font-medium">{t.title}</div>
+        {passed && t.rank_score != null && (
+          <Mono className="shrink-0 rounded-[2px] bg-accent-soft px-1.5 py-px font-medium text-accent">{t.rank_score}</Mono>
+        )}
         {t.open_attentions > 0 && (
-          <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-full bg-warn-soft px-1.5 text-[10.5px] font-medium text-warn">
+          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[2px] bg-warn-soft px-1.5 py-px text-[10.5px] font-medium text-warn">
             <BellRing className="size-2.5" />
             {t.open_attentions}
           </span>
         )}
       </div>
-      <div className="mt-2 flex items-center gap-2 text-[11px] text-mute">
-        <span>{KIND_LABEL[t.kind] ?? t.kind}</span>
-        <span>·</span>
-        <Mono>{t.autonomy}</Mono>
-        {t.control === 'human' && (
-          <>
-            <span>·</span>
-            <span className="text-warn">人工</span>
-          </>
-        )}
-        <span>·</span>
-        <span>
-          激活 <Mono className="text-dim">{t.activation_count}</Mono>
-        </span>
-        <span className="ml-auto">{ago(t.updated_at)}</span>
+      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-mute">
+        {t.city && <span>{t.city}</span>}
+        {t.salary_text && <span>{t.salary_text}</span>}
+        {!t.city && !t.salary_text && <span>{KIND_LABEL[t.kind] ?? t.kind}</span>}
+        {t.stage_a_passed === false && <span className="text-dim">· 未过筛</span>}
+        {t.control === 'human' && <span className="text-warn">· 人工</span>}
+        <span className="ml-auto shrink-0">{ago(t.updated_at)}</span>
       </div>
     </button>
-  )
-}
-
-function Empty() {
-  return (
-    <div className="grid h-full place-items-center text-dim">
-      <div className="text-center">
-        <Radio className="mx-auto mb-3 size-5 text-mute" strokeWidth={1.5} />
-        选择一个委托，查看它的激活轨迹
-      </div>
-    </div>
   )
 }
 
@@ -169,29 +243,27 @@ function TicketTrace({
   tick,
   onChanged,
   onNotice,
+  role,
 }: {
   id: string
   tick: number
   onChanged: () => void
   onNotice: (tone: Notice['tone'], text: string) => void
+  role: Role
 }) {
   const [detail, setDetail] = useState<TicketDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const shown = useRef<string | null>(null)
+  const [jdExpanded, setJdExpanded] = useState(false)
+  const [tab, setTab] = useState<'conversation' | 'trace'>('conversation')
   const revision = useRef(0)
 
   useEffect(() => {
     let alive = true
     const requested = revision.current
-    if (shown.current !== id) {
-      setDetail(null)
-      setError(null)
-    }
     api
       .ticket(id)
       .then((d) => {
         if (!alive || requested !== revision.current) return
-        shown.current = id
         setDetail(d)
         setError(null)
       })
@@ -212,80 +284,152 @@ function TicketTrace({
     : 0
 
   return (
-    <div key={ticket.id} className="anim-rise mx-auto flex max-w-[860px] flex-col gap-7 px-9 py-8">
-      <header>
+    <div className="mx-auto flex w-full max-w-[920px] flex-col gap-3 px-4 py-4 sm:px-6">
+      <header className="border-b border-line pb-3">
         <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-[17px] font-semibold tracking-tight">{ticket.title}</h2>
           <StatusBadge status={ticket.status} />
-          <Tag>{KIND_LABEL[ticket.kind] ?? ticket.kind}</Tag>
-          <Tag title={AUTONOMY_HINT[ticket.autonomy]}>
-            <Mono>{AUTONOMY_HINT[ticket.autonomy] ?? ticket.autonomy}</Mono>
-          </Tag>
-          <Mono className="ml-auto text-mute">#{shortId(ticket.id)}</Mono>
+          {opp?.stage && <Tag>{STAGE_LABEL[opp.stage] ?? opp.stage}</Tag>}
+          {opp?.control === 'human' && <Tag className="bg-warn-soft text-warn">人工接管</Tag>}
         </div>
-        <h2 className="mt-3 text-[20px] font-semibold tracking-tight">{ticket.title}</h2>
-        {ticket.goal && <p className="mt-1 text-[13.5px] leading-relaxed text-dim">{ticket.goal}</p>}
-        {subs.length > 0 && <Subs subs={subs} />}
+        {opp && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-dim">
+            {opp.company && <span className="inline-flex items-center gap-1 font-medium text-fg"><Building2 className="size-3.5 text-mute" />{opp.company}</span>}
+            {opp.city && <span className="inline-flex items-center gap-1"><MapPin className="size-3.5 text-mute" />{opp.city}</span>}
+            {opp.salary_text && <span className="inline-flex items-center gap-1"><Wallet className="size-3.5 text-mute" />{opp.salary_text}</span>}
+            {opp.stage_a_passed === true && (
+              <>
+                <span className="font-mono font-semibold text-accent">{opp.rank_score ?? 0} 分</span>
+                {opp.pool_bucket && <Tag>{POOL_LABEL[opp.pool_bucket] ?? '其他队列'}</Tag>}
+                {SCORE_DIMS.map(([key, label, max]) => {
+                  const val = opp.score_breakdown?.[key]
+                  return typeof val === 'number' ? <span key={key} className="text-[11.5px]">{label} <Mono className="text-fg">{val}/{max}</Mono></span> : null
+                })}
+                {typeof opp.score_breakdown?.risk_penalty === 'number' && opp.score_breakdown.risk_penalty < 0 && (
+                  <span className="text-[11.5px] text-danger">扣分 <Mono>{opp.score_breakdown.risk_penalty}</Mono></span>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {opp?.stage_a_passed === false && opp.stage_a_reasons && opp.stage_a_reasons.length > 0 && (
+          <p className="mt-2 border-l-2 border-warn bg-warn-soft/50 px-2.5 py-1 text-[12px] text-warn">
+            未过初筛：{opp.stage_a_reasons.join('；')}
+          </p>
+        )}
+        {opp && ((opp.risk_flags?.length ?? 0) > 0 || (opp.gap_tags?.length ?? 0) > 0) && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {opp.risk_flags?.map((flag) => <Tag key={flag} className="bg-danger-soft text-danger">风险 · {flag}</Tag>)}
+            {opp.gap_tags?.map((gap) => <Tag key={gap} className="bg-warn-soft text-warn">待补 · {gap}</Tag>)}
+          </div>
+        )}
       </header>
 
-      <ControlBar
-        ticket={ticket}
-        control={opp?.control ?? null}
-        onApplied={({ ticket, opportunity }) => {
-          revision.current++
-          setDetail((d) => d && d.ticket.id === ticket.id ? { ...d, ticket, opportunity } : d)
-          onChanged()
-        }}
-        onNotice={onNotice}
-      />
-
-      {opp && (
-        <div className="rounded-2xl border border-line bg-panel p-5">
-          <div className="mb-3 font-mono text-[10px] tracking-[0.16em] text-mute uppercase">岗位上下文</div>
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[13px]">
-            {opp.company && (
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <Building2 className="size-3.5 text-mute" />
-                {opp.company}
-              </span>
-            )}
-            {opp.title && <span>{opp.title}</span>}
-            {opp.city && (
-              <span className="inline-flex items-center gap-1.5 text-dim">
-                <MapPin className="size-3.5 text-mute" />
-                {opp.city}
-              </span>
-            )}
-            {opp.salary_text && (
-              <span className="inline-flex items-center gap-1.5 text-dim">
-                <Wallet className="size-3.5 text-mute" />
-                {opp.salary_text}
-              </span>
-            )}
-            <span className="ml-auto flex items-center gap-1.5">
-              {opp.stage && <Tag>{STAGE_LABEL[opp.stage] ?? opp.stage}</Tag>}
-              {opp.control && (
-                <Tag className={opp.control === 'human' ? 'border-warn/40 text-warn' : 'text-accent'}>
-                  {opp.control === 'human' ? '人工接管' : 'Agent 代理'}
-                </Tag>
-              )}
-            </span>
-          </div>
-          {opp.jd_summary && <p className="mt-3 text-[13px] leading-relaxed text-dim">{opp.jd_summary}</p>}
-        </div>
-      )}
-
-      <div className="grid grid-cols-3 gap-3">
-        <Stat icon={Layers} label="激活次数" value={String(activations.length)} />
-        <Stat icon={Cpu} label="Token 总量" value={tokens.toLocaleString('en-US')} />
-        <Stat icon={Gauge} label="平均耗时" value={activations.length ? `${lat} ms` : '—'} />
+      <div className="flex flex-wrap items-center gap-2">
+        {role === 'owner' && <TicketActions ticketId={ticket.id} opportunity={opp} onNotice={onNotice} onChanged={onChanged} />}
+        {role === 'owner' && <TicketControl
+          ticket={ticket}
+          control={opp?.control ?? null}
+          onApplied={({ ticket, opportunity }) => {
+            revision.current++
+            setDetail((d) => d && { ...d, ticket, opportunity })
+            onChanged()
+          }}
+          onNotice={onNotice}
+        />}
       </div>
 
-      <Trace detail={detail} />
+      <div className="flex border-b border-line">
+        {([['conversation', '沟通与详情'], ['trace', '记录与追溯']] as const).map(([id, label]) => (
+          <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}
+            className={cn('min-h-10 border-b-2 px-3 py-2 text-[12px]', tab === id ? 'border-accent font-medium text-fg' : 'border-transparent text-dim')}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'conversation' && (opp || detail.messages?.length || detail.outbox.length) ? <Conversation detail={detail} onNotice={onNotice} onMarked={(id) => {
+        revision.current++
+        setDetail((d) => d && { ...d, outbox: d.outbox.map((row) => row.id === id ? { ...row, status: 'sent' } : row) })
+      }} /> : null}
+
+      {tab === 'conversation' && opp && (opp.dossier_notes || opp.jd_summary) && (
+        <div className="divide-y divide-line border border-line bg-panel">
+          {opp.dossier_notes && (
+            <details open={opp.dossier_notes.length <= 180} className="px-3.5 py-2.5">
+              <summary className="cursor-pointer text-[12.5px] font-medium">岗位备注与摘要</summary>
+              <p className="mt-2 break-words whitespace-pre-wrap text-[12.5px] leading-relaxed text-dim">{opp.dossier_notes}</p>
+            </details>
+          )}
+          {opp.jd_summary && (
+            <details open={jdExpanded} onToggle={(e) => setJdExpanded(e.currentTarget.open)} className="px-3.5 py-2.5">
+              <summary className="cursor-pointer text-[12.5px] font-medium">岗位 JD 原文（{opp.jd_summary.length} 字）</summary>
+              <p className="mt-2 break-words whitespace-pre-wrap text-[12.5px] leading-relaxed text-dim">{opp.jd_summary}</p>
+            </details>
+          )}
+        </div>
+      )}
+      {tab === 'trace' && <details open className="border border-line p-3">
+        <summary className="cursor-pointer font-medium">记录与追溯</summary>
+        <div className="mt-3 space-y-4">
+          <Mono className="break-all text-dim">#{ticket.id}</Mono>
+          {subs.length > 0 && <Subs subs={subs} />}
+          <div className="grid grid-cols-3 gap-2">
+            <Stat icon={Layers} label="激活次数" value={String(ticket.activation_count)} />
+            <Stat icon={Cpu} label="Token 总量" value={tokens.toLocaleString('en-US')} />
+            <Stat icon={Gauge} label="平均耗时" value={activations.length ? `${lat} ms` : '—'} />
+          </div>
+          <Trace detail={detail} />
+        </div>
+      </details>}
     </div>
   )
 }
 
-/* ---------- 订阅标签 ---------- */
+function Conversation({ detail, onMarked, onNotice }: { detail: TicketDetail; onMarked: (id: string) => void; onNotice: (tone: Notice['tone'], text: string) => void }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const { activeTasks } = useProcessing()
+  const task = activeTasks[detail.ticket.id]
+  const lines: (TicketMessage & { status?: OutboxStatus })[] = [...(detail.messages ?? [])]
+  if (!lines.length) {
+    for (const e of detail.events) {
+      const body = messageText(e.payload)
+      if (e.type !== 'hr_message' || !body) continue
+      lines.push({
+        id: e.id, direction: 'inbound', text: body,
+        sender: typeof e.payload.sender === 'string' ? e.payload.sender : '',
+        sent_at: typeof e.payload.sent_at === 'string' ? e.payload.sent_at : e.created_at,
+      })
+    }
+  }
+  const messages = detail.messages ?? []
+  for (const outbox of detail.outbox) {
+    if (!['awaiting_manual', 'pending', 'backoff', 'blocked'].includes(outbox.status)) continue
+    if (messages.some((message) => message.direction === 'outbound' && message.platform_msg_id && message.platform_msg_id === outbox.receipt?.message_id)) continue
+    const body = messageText(outbox.payload)
+    if (body) lines.push({ id: outbox.id, direction: 'outbound', sender: '', text: body, sent_at: outbox.created_at, status: outbox.status })
+  }
+  lines.sort((a, b) => (parseTime(a.sent_at) ?? 0) - (parseTime(b.sent_at) ?? 0))
+  return <section className="border border-line bg-panel p-3">
+    <h3 className="text-[14px] font-semibold">沟通记录</h3>
+    {task && <div className="mt-2 border-l border-accent pl-2 text-accent"><TaskStatus task={task} /></div>}
+    {lines.length ? <ol className="mt-3 max-h-[26rem] space-y-3 overflow-y-auto">
+      {lines.map((line) => <li key={line.id} className={cn('rounded-[2px] border-l-2 py-1 pl-3', line.direction === 'inbound' ? 'border-info/50' : 'border-accent/50')}>
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-dim">
+          <span>{line.direction === 'inbound' ? '来信' : '出站'}{line.sender && ` · ${line.sender}`}</span>
+          {line.status && <OutboxBadge s={line.status} />}
+          <time dateTime={line.sent_at} className="ml-auto">{stamp(line.sent_at)}</time>
+        </div>
+          <p className="mt-1 whitespace-pre-wrap break-words">{line.text}</p>
+          {line.direction === 'outbound' && line.status && ['awaiting_manual', 'pending', 'backoff', 'blocked'].includes(line.status) && <button disabled={busy === line.id} onClick={() => {
+            if (busy) return
+            setBusy(line.id)
+            api.markSent(line.id).then(() => { onMarked(line.id); onNotice('ok', '已记录手动发送回执') }).catch((e: unknown) => onNotice('error', e instanceof Error ? e.message : '保存失败')).finally(() => setBusy(null))
+          }} className="mt-2 border border-line-strong px-2 py-1 text-[11px] disabled:opacity-50">{busy === line.id ? '保存中…' : '标记已发送'}</button>}
+      </li>)}
+    </ol> : <p className="mt-2 text-dim">暂无往来记录，可在下方录入 HR 来信。</p>}
+  </section>
+}
 
 function Subs({ subs }: { subs: Subscription[] }) {
   return (
@@ -306,119 +450,9 @@ function Subs({ subs }: { subs: Subscription[] }) {
   )
 }
 
-/* ---------- 控制条：自主级别 / 接管 / 取消 ---------- */
-
-const LEVELS: Autonomy[] = ['L0', 'L1', 'L2']
-
-function Seg<T extends string>({
-  value,
-  options,
-  disabled,
-  onPick,
-}: {
-  value: T
-  options: { id: T; label: string; icon?: typeof Bot; title?: string }[]
-  disabled: boolean
-  onPick: (v: T) => void
-}) {
-  return (
-    <div className="inline-flex rounded-lg border border-line bg-bg/50 p-0.5">
-      {options.map(({ id, label, icon: Icon, title }) => (
-        <button
-          key={id}
-          title={title}
-          disabled={disabled}
-          aria-pressed={id === value}
-          onClick={() => id !== value && onPick(id)}
-          className={cn(
-            'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-            id === value ? 'bg-raised text-fg shadow-[0_0_0_1px_var(--line-strong)]' : 'text-dim hover:text-fg',
-          )}
-        >
-          {Icon && <Icon className="size-3.5" strokeWidth={1.9} />}
-          {label}
-        </button>
-      ))}
-    </div>
-  )
-}
-
-function ControlBar({
-  ticket,
-  control,
-  onApplied,
-  onNotice,
-}: {
-  ticket: TicketSummary
-  control: Control | null
-  onApplied: (result: Pick<TicketDetail, 'ticket' | 'opportunity'>) => void
-  onNotice: (tone: Notice['tone'], text: string) => void
-}) {
-  const [busy, setBusy] = useState(false)
-  const [armed, setArmed] = useState(false)
-  const cancelled = ticket.status === 'cancelled'
-
-  useEffect(() => {
-    if (!armed) return
-    const t = window.setTimeout(() => setArmed(false), 3000)
-    return () => window.clearTimeout(t)
-  }, [armed])
-
-  const patch = async (body: TicketControlPatch, ok: string) => {
-    setBusy(true)
-    try {
-      const result = await api.control(ticket.id, body)
-      onApplied(result)
-      onNotice('ok', ok)
-    } catch (e) {
-      onNotice('error', e instanceof Error ? e.message.slice(0, 140) : '控制未能生效')
-    } finally {
-      setBusy(false)
-      setArmed(false)
-    }
-  }
-
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 rounded-2xl border border-line bg-panel px-4 py-3">
-      <Seg
-        value={ticket.autonomy}
-        disabled={busy || cancelled}
-        options={LEVELS.map((l) => ({ id: l, label: l, title: AUTONOMY_HINT[l] }))}
-        onPick={(l) => {
-          void patch({ autonomy: l }, `自主级别已切换为 ${AUTONOMY_HINT[l]}`)
-        }}
-      />
-      {control && <Seg<Control>
-        value={control}
-        disabled={busy || cancelled}
-        options={[
-          { id: 'human', label: '人工接管', icon: Hand, title: '新消息不再自动外发' },
-          { id: 'agent', label: 'Agent 托管', icon: Bot, title: '由 Agent 按自主级别推进' },
-        ]}
-        onPick={(c) => {
-          void patch({ control: c }, c === 'human' ? '已人工接管，新消息不再自动外发' : '已交还 Agent 托管')
-        }}
-      />}
-      <button
-        disabled={busy || cancelled}
-        onClick={() => (armed ? void patch({ status: 'cancelled' }, '委托已取消，迟到消息只记入时间线') : setArmed(true))}
-        className={cn(
-          'ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-          armed
-            ? 'border-danger/60 bg-danger-soft text-danger'
-            : 'border-line text-dim hover:border-danger/50 hover:text-danger',
-        )}
-      >
-        {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Ban className="size-3.5" />}
-        {cancelled ? '已取消' : armed ? '再点一次确认取消' : '取消委托'}
-      </button>
-    </div>
-  )
-}
-
 function Stat({ icon: Icon, label, value }: { icon: typeof Cpu; label: string; value: string }) {
   return (
-    <div className="rounded-xl border border-line bg-panel px-4 py-3">
+    <div className="rounded-[2px] border border-line bg-panel px-4 py-3">
       <div className="flex items-center gap-1.5 text-[11.5px] text-mute">
         <Icon className="size-3.5" strokeWidth={1.7} />
         {label}
@@ -474,26 +508,23 @@ function Trace({ detail }: { detail: TicketDetail }) {
   return (
     <div>
       <div className="mb-4 flex items-center gap-2">
-        <h3 className="text-[14px] font-semibold">激活轨迹</h3>
-        <span className="flex items-center gap-1.5 text-[11.5px] text-mute">
-          <span className="size-1.5 rounded-full bg-accent anim-ping" /> 实时
-        </span>
-        <span className="ml-auto text-[11.5px] text-mute">事件 → 激活 → 出站 / 提请</span>
+        <h3 className="text-[14px] font-semibold">处理记录</h3>
+        <span className="ml-auto text-[11.5px] text-mute">来信 → 处理 → 回复 / 待办</span>
       </div>
 
       {groups.length === 0 && !hasLoose ? (
-        <div className="rounded-xl border border-dashed border-line-strong px-4 py-12 text-center text-dim">
-          委托正在休眠，等待下一个事件唤醒
+        <div className="rounded-[2px] border border-dashed border-line-strong px-4 py-12 text-center text-dim">
+          暂无处理记录。可在资料库补充相关资料。
         </div>
       ) : (
         <ol className="flex flex-col gap-3">
           {hasLoose && (
-            <li className="rounded-xl border border-line bg-panel p-4">
+            <li className="rounded-[2px] border border-line bg-panel p-4">
               <Branches outbox={loose.outbox} attentions={loose.attentions} />
             </li>
           )}
           {groups.map((g, i) => (
-            <li key={g.key} className={cn('rounded-xl border border-line bg-panel p-4', i === 0 && 'anim-flash')}>
+            <li key={g.key} className={cn('rounded-[2px] border border-line bg-panel p-4', i === 0 && 'anim-flash')}>
               <div className="relative flex flex-col gap-3 pl-7">
                 <span className="absolute top-3 bottom-3 left-[9px] w-px bg-line-strong" />
                 {g.event ? (
@@ -549,7 +580,7 @@ function ActivationNode({ a }: { a: ActivationRow }) {
       title="激活"
       time={a.created_at}
       body={a.summary}
-      badge={a.outcome ? <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium', outcomeTone(a.outcome))}>{a.outcome}</span> : undefined}
+      badge={a.outcome ? <span className={cn('rounded-[2px] px-2 py-0.5 text-[11px] font-medium', outcomeTone(a.outcome))}>{a.outcome}</span> : undefined}
       meta={
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-mute">
           {a.model && <Mono className="text-dim">{a.model}</Mono>}
@@ -605,7 +636,7 @@ function Branches({ outbox, attentions }: { outbox: OutboxRow[]; attentions: Att
           body={a.title ?? a.prompt}
           badge={
             a.status && (
-              <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium', a.status === 'open' ? 'bg-warn-soft text-warn' : 'bg-raised text-dim')}>
+              <span className={cn('rounded-[2px] px-2 py-0.5 text-[11px] font-medium', a.status === 'open' ? 'bg-warn-soft text-warn' : 'bg-raised text-dim')}>
                 {a.status === 'open' ? '待处理' : '已处理'}
               </span>
             )
@@ -635,7 +666,7 @@ function Node({
 }) {
   return (
     <div className="relative">
-      <span className="absolute top-0 -left-7 grid size-[19px] place-items-center rounded-full border border-line-strong bg-panel">
+      <span className="absolute top-0 -left-7 grid size-[19px] place-items-center rounded-[2px] border border-line-strong bg-panel">
         <Icon className={cn('size-2.5', tone)} strokeWidth={2.2} />
       </span>
       <div className="flex items-center gap-2">

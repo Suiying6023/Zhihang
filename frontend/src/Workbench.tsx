@@ -1,16 +1,17 @@
 /** 组装工作台页面，协调导航、通知、资料投喂与访客管理。 */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, CircleAlert, Info, Moon, TriangleAlert } from 'lucide-react'
-import { api } from './api'
 import { CompaniesView } from './CompaniesView'
-import { DemoBar, type Notice } from './DemoBar'
-import { DropView, type DropFlow } from './DropView'
+import { DropView } from './DropView'
+import { FactsView } from './FactsView'
 import { GuestDrawer } from './GuestDrawer'
 import { InboxView } from './InboxView'
 import { PulseDock } from './PulseDock'
 import { Sidebar, type View } from './Sidebar'
 import { TicketsView } from './TicketsView'
-import type { AuthMe, DropRequest } from './types'
+import { ModelLogsView } from './ModelLogsView'
+import { ProcessingBar, ProcessingContext } from './Processing'
+import type { AuthMe, Notice } from './types'
 import { cn } from './ui'
 import { useWorkbench } from './useWorkbench'
 
@@ -22,12 +23,11 @@ const NOTICE_STYLE: Record<Notice['tone'], { icon: typeof Info; tone: string }> 
 }
 
 export function Workbench({ me, onLogout }: { me: AuthMe; onLogout: () => void }) {
-  const wb = useWorkbench(true)
+  const wb = useWorkbench()
   const [view, setView] = useState<View>('inbox')
   const [selected, setSelected] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [guestsOpen, setGuestsOpen] = useState(false)
-  const [dropFlow, setDropFlow] = useState<DropFlow | null>(null)
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
   const noticeId = useRef(0)
 
@@ -55,32 +55,18 @@ export function Workbench({ me, onLogout }: { me: AuthMe; onLogout: () => void }
     setView('tickets')
   }
 
-  const submitDrop = async (body: DropRequest) => {
-    try {
-      const r = await api.drop(body)
-      setDropFlow({ eventId: r.event_id, entityId: r.entity_id, title: body.title,
-                    kind: body.kind, opportunityId: body.opportunity_id })
-      setView('drop')
-      say('ok', r.deduplicated ? '该投喂已收录过，未重复处理' : '已受理投喂，ingest 正在唤醒相关委托')
-      wb.nudge()
-      return true
-    } catch (e) {
-      say('error', e instanceof Error ? e.message.slice(0, 140) : '投喂未能提交')
-      return false
-    }
-  }
-
   const ns = notice ? NOTICE_STYLE[notice.tone] : null
+  const processing = { activeTasks: wb.activeTasks, startTask: wb.startTask, finishTask: wb.finishTask }
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-full flex-col md:flex-row">
       <Sidebar
         view={view}
         onView={setView}
         pending={wb.inbox.length}
         ticketCount={wb.tickets.length}
+        passedCount={wb.tickets.filter((ticket) => ticket.stage_a_passed).length}
         link={wb.link}
-        health={wb.health}
         role={me.role}
         canLogout={me.role === 'guest' || !me.local_trusted}
         onGuests={() => setGuestsOpen(true)}
@@ -89,37 +75,35 @@ export function Workbench({ me, onLogout }: { me: AuthMe; onLogout: () => void }
         onToggleTheme={() => setDark((d) => !d)}
       />
 
-      <main className="relative flex min-w-0 flex-1 flex-col">
-        <DemoBar
-          tickets={wb.tickets}
-          health={wb.health}
-          preferredTicketId={selected}
-          onNotice={say}
-          onNudge={wb.nudge}
-          onDrop={submitDrop}
-        />
-
+      <ProcessingContext.Provider value={processing}>
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {notice && ns && (
           <div
             key={notice.id}
-            className="anim-rise absolute top-16 left-1/2 z-20 flex max-w-[560px] -translate-x-1/2 items-center gap-2 rounded-full border border-line-strong bg-panel px-4 py-2 text-[12.5px] shadow-[0_8px_30px_-12px_rgba(0,0,0,0.5)]"
+            role="status"
+            className="fixed top-3 left-1/2 z-[60] flex w-max max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-[2px] border border-line-strong bg-panel px-4 py-2 text-[12.5px] "
           >
             <ns.icon className={cn('size-3.5 shrink-0', ns.tone)} />
             <span className="truncate">{notice.text}</span>
           </div>
         )}
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <ProcessingBar />
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           {view === 'inbox' && (
-            <InboxView
+          <InboxView
               items={wb.inbox}
+              tickets={wb.tickets}
+              tick={wb.tick}
               loaded={wb.loaded}
               onOpenTicket={openTicket}
+              onNavigate={setView}
               onResolved={() => {
                 say('ok', '决定已提交')
                 wb.nudge()
               }}
               onError={(m) => say('error', m)}
+              role={me.role}
             />
           )}
           {view === 'tickets' && (
@@ -131,20 +115,25 @@ export function Workbench({ me, onLogout }: { me: AuthMe; onLogout: () => void }
               tick={wb.tick}
               onChanged={wb.nudge}
               onNotice={say}
+              canSync={me.role === 'owner'}
+              role={me.role}
             />
           )}
-          {view === 'companies' && <CompaniesView tick={wb.tick} />}
+          {view === 'companies' && <CompaniesView tick={wb.tick} tickets={wb.tickets} onOpenTicket={openTicket} />}
+          {view === 'facts' && <FactsView tick={wb.tick} onNotice={say} onChanged={wb.nudge} role={me.role} />}
           {view === 'drop' && (
             <DropView
               tickets={wb.tickets}
               tick={wb.tick}
-              flow={dropFlow}
-              onSubmit={submitDrop}
-              onOpenTicket={openTicket}
+              onChanged={wb.nudge}
+              onNotice={say}
+              role={me.role}
             />
           )}
+          {view === 'logs' && <ModelLogsView />}
         </div>
       </main>
+      </ProcessingContext.Provider>
 
       {me.role === 'owner' && <GuestDrawer open={guestsOpen} onClose={() => setGuestsOpen(false)} onNotice={say} />}
       <PulseDock pulses={wb.pulses} onDismiss={wb.dismissPulse} />

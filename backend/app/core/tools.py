@@ -1,111 +1,166 @@
-"""Bounded LangGraph tools for retrieval, schedule checks and feedback events."""
-from typing import Any, Literal, NotRequired, TypedDict
+"""Tools available to a ticket activation. Writes are staged until the event commits."""
 
-from langchain_core.runnables import RunnableConfig
-from pydantic import BaseModel, Field
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import domain as d
-from app.core.bus import insert_event
-from app.core.llm import LlmRouter
-from app.core.memory import search_memory
-from app.core.policy import slot_of, topics
-from app.db import ActivationRow, AttentionRow, OpportunityRow
+from app.core.memory import Embedder, search_knowledge
+from app.db import InterviewRow
 
+INTERVIEW = ("面试", "约面", "一面", "二面", "终面", "约个时间", "安排时间")
 MAX_TOOL_STEPS = 4
+LOCAL_TZ = timezone(timedelta(hours=8))
 
 
-class MemoryQuery(BaseModel):
-    query: str = Field(min_length=1, max_length=240)
+class SearchKnowledge(BaseModel):
+    """检索个人事实、复盘记忆与带来源的知识片段。"""
+
+    query: str = Field(min_length=1, max_length=500)
 
 
-class ActivationState(TypedDict):
+class CheckSchedule(BaseModel):
+    """查询指定 ISO 日期或时间的面试安排。未给时区时采用 UTC+8。"""
+
+    date_hint: str = Field(min_length=1, max_length=64)
+
+
+class UpdateDossier(BaseModel):
+    """向当前岗位追加档案记录。HR 约束的值须引用本次来信原文。"""
+
+    note: str = Field(min_length=1, max_length=2000)
+    hr_fact_predicate: str | None = Field(default=None, min_length=1, max_length=200)
+    hr_fact_value: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def fact_pair(self):
+        if bool(self.hr_fact_predicate) != bool(self.hr_fact_value):
+            raise ValueError("请同时提供事实字段和原文")
+        return self
+
+
+class EmitFeedback(BaseModel):
+    """从本次面试复盘提取需要练习的主题，通知岗位和学习委托。"""
+
+    weak_topics: list[str] = Field(min_length=1, max_length=16)
+
+
+@dataclass
+class ActivationState:
     ticket_id: str
     ticket_kind: str
-    ticket_title: str
-    ticket_autonomy: str
-    opportunity_control: str
-    opportunity_text: str
-    event_id: str
+    title: str
     event_type: str
-    event_payload: dict[str, Any]
-    tool_queue: list[str]
-    tool_calls: list[dict[str, Any]]
-    memory_hits: list[dict[str, Any]]
-    timeline: list[str]
-    schedule_check: NotRequired[dict[str, Any]]
-    emitted_event_id: NotRequired[str | None]
-    decision: NotRequired[dict[str, Any]]
-    resume_payload: NotRequired[dict[str, Any]]
-    model_used: NotRequired[str]
-    tokens_in: NotRequired[int]
-    tokens_out: NotRequired[int]
+    payload: dict[str, Any]
+    guest_token_id: str | None
+    opportunity_id: str | None
+    context: dict[str, Any]
+    scheduled_at: datetime | None
+    schedule: dict[str, Any] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    hr_facts: list[tuple[str, str]] = field(default_factory=list)
+    weak_topics: list[str] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
 
-
-async def tool_step(state: ActivationState, config: RunnableConfig) -> dict[str, Any]:
-    session: AsyncSession = config.get("configurable", {})["session"]
-    router: LlmRouter = config.get("configurable", {})["router"]
-    name, *remaining = state["tool_queue"]
-    payload = state["event_payload"]
-    material = f"{payload.get('title', '')} {payload.get('content', '')}".strip()
-    body = str(payload.get("text") or payload.get("message") or material or "到岗时间 履历")
-    trace: dict[str, Any] = {"tool": name}
-    patch: dict[str, Any] = {"tool_queue": remaining, "tool_calls": [*state["tool_calls"], trace]}
-    if name == "search_memory":
-        request = await router.complete_structured(
-            tool=name, schema=MemoryQuery,
-            system_prompt="根据当前任务提取检索词，查询相关履历或复盘记忆。",
-            user_payload={"task": state["ticket_title"], "event": state["event_type"],
-                          "material": payload},
-            sandbox_fallback=lambda: MemoryQuery(query=body[:240]),
+    @property
+    def is_debrief(self) -> bool:
+        return (
+            self.ticket_kind == d.TicketKind.INGEST
+            and self.event_type == d.EventType.USER_DROP
+            and self.payload.get("kind", "debrief") == "debrief"
         )
-        hits = await search_memory(session, request.data.query)
-        patch["memory_hits"] = hits
-        trace.update(query=request.data.query, hits=len(hits), **request.trace())
-    elif name == "get_timeline":
-        stmt = select(ActivationRow.summary).filter_by(ticket_id=state["ticket_id"])
-        stmt = stmt.order_by(ActivationRow.created_at.desc()).limit(5)
-        history = list(await session.scalars(stmt))
-        patch["timeline"] = history
-        trace.update(ticket_id=state["ticket_id"], count=len(history))
-    elif name == "check_schedule":
-        slot = slot_of(body)
-        stmt = select(AttentionRow.resolution_json).filter_by(status=d.AttentionStatus.RESOLVED)
-        conflicts = [r["decision"] for r in await session.scalars(stmt)
-                     if r and slot in str(r.get("decision", ""))]
-        patch["schedule_check"] = {"slot": slot, "available": not conflicts, "conflicts": conflicts}
-        trace.update(available=not conflicts)
-    elif name == "emit_event":
-        opp_id = payload.get("opportunity_id")
-        if not opp_id:
-            matches = [o.id for o in await session.scalars(select(OpportunityRow))
-                       if o.company and o.company in body]
-            opp_id = matches[0] if len(matches) == 1 else None
-        source = state["event_id"]
-        material_fields = {k: payload[k] for k in ("title", "content")}
-        feedback_args = await router.complete_structured(
-            tool=name, schema=d.FeedbackFields,
-            system_prompt="从面试复盘中提取明确需要补强的技术主题，发布给岗位和学习委托。",
-            user_payload=material_fields,
-            sandbox_fallback=lambda: d.FeedbackFields(weak_topics=topics(material_fields)),
-        )
-        weak_topics = feedback_args.data.weak_topics or topics(material_fields)
-        feedback = d.EventIn(
-            type=d.EventType.INTERVIEW_FEEDBACK, dedup_key=f"feedback:{source}",
-            entity_type=d.EntityType.OPPORTUNITY if opp_id else d.EntityType.FACT,
-            entity_id=opp_id or f"debrief-{source}",
-            payload={**material_fields, "weak_topics": weak_topics,
-                     "source_event_id": source},
-        )
-        event_id, _ = await insert_event(session, feedback)
-        trace.update(type=feedback.type.value, entity_id=feedback.entity_id, event_id=event_id,
-                     weak_topics=weak_topics, **feedback_args.trace())
-        patch["emitted_event_id"] = event_id
-    return patch
+
+    @property
+    def inbound_text(self) -> str:
+        return str(self.payload.get("text") or self.payload.get("message") or "")
+
+    def tools(self) -> dict[str, type[BaseModel]]:
+        available: dict[str, type[BaseModel]] = {
+            "search_knowledge": SearchKnowledge,
+            "check_schedule": CheckSchedule,
+        }
+        if self.opportunity_id and self.ticket_kind == d.TicketKind.OPPORTUNITY:
+            available["update_dossier"] = UpdateDossier
+        if self.is_debrief:
+            available["emit_feedback"] = EmitFeedback
+        return available
 
 
-def next_step(state: ActivationState) -> Literal["tool_step", "decide_plan"]:
-    if state["tool_queue"] and len(state["tool_calls"]) < MAX_TOOL_STEPS:
-        return "tool_step"
-    return "decide_plan"
+def requested_time(payload: dict[str, Any]) -> datetime | None:
+    value = payload.get("scheduled_at")
+    if not value:
+        text = str(payload.get("text") or payload.get("message") or "")
+        if not any(word in text for word in INTERVIEW):
+            return None
+        match = re.search(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?", text)
+        if not match:
+            return None
+        value = match.group()
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return stamp.astimezone(LOCAL_TZ) if stamp.tzinfo else stamp.replace(tzinfo=LOCAL_TZ)
+
+
+async def check_schedule(session: AsyncSession, date_hint: str) -> dict[str, Any]:
+    try:
+        if len(date_hint) == 10:
+            start = datetime.combine(date.fromisoformat(date_hint), time.min, LOCAL_TZ)
+            when = (InterviewRow.scheduled_at >= start) & (
+                InterviewRow.scheduled_at < start + timedelta(days=1)
+            )
+        else:
+            stamp = datetime.fromisoformat(date_hint)
+            start = stamp if stamp.tzinfo else stamp.replace(tzinfo=LOCAL_TZ)
+            when = (InterviewRow.scheduled_at > start - timedelta(minutes=60)) & (
+                InterviewRow.scheduled_at < start + timedelta(minutes=60)
+            )
+    except ValueError:
+        return {"available": None, "question": "需要具体面试日期或时间"}
+    stmt = select(InterviewRow).where(when, InterviewRow.status == "scheduled")
+    booked = [
+        {
+            "opportunity_id": row.opportunity_id,
+            "round_label": row.round_label,
+            "scheduled_at": row.scheduled_at.isoformat(),
+        }
+        for row in await session.scalars(stmt.order_by(InterviewRow.scheduled_at))
+    ]
+    return {"date_hint": date_hint, "available": not booked, "interviews": booked}
+
+
+async def run_tool(
+    state: ActivationState,
+    args: BaseModel,
+    sessions: async_sessionmaker[AsyncSession],
+    embedder: Embedder,
+) -> Any:
+    if isinstance(args, SearchKnowledge):
+        async with sessions() as session:
+            return await search_knowledge(session, args.query, embedder=embedder)
+    if isinstance(args, CheckSchedule):
+        async with sessions() as session:
+            return await check_schedule(session, args.date_hint)
+    if isinstance(args, EmitFeedback) and state.is_debrief:
+        state.weak_topics = args.weak_topics
+        return {"weak_topics": state.weak_topics}
+    if isinstance(args, UpdateDossier) and state.opportunity_id:
+        if args.hr_fact_predicate and args.hr_fact_value:
+            if (
+                state.event_type != d.EventType.HR_MESSAGE
+                or args.hr_fact_value not in state.inbound_text
+            ):
+                return {"error": "HR 事实需引用本次来信"}
+            fact = (args.hr_fact_predicate, args.hr_fact_value)
+            if fact not in state.hr_facts:
+                state.hr_facts.append(fact)
+        if args.note not in state.notes:
+            state.notes.append(args.note)
+        return {"note": args.note}
+    raise ValueError("当前委托没有该工具")

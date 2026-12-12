@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: zhihang_v2
       POSTGRES_USER: zhihang
-      POSTGRES_PASSWORD: local-demo-only
+      POSTGRES_PASSWORD: zhihang
     ports:
       - "127.0.0.1:5433:5432"
     volumes:

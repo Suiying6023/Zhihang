@@ -97,64 +97,19 @@ input:focus-visible {
   outline-offset: 1px;
 }
 
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+@keyframes processing-flow {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
 }
 
-@keyframes slide-in {
-  from {
-    opacity: 0;
-    transform: translateX(14px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@keyframes ping-soft {
-  0% {
-    box-shadow: 0 0 0 0 var(--accent-soft);
-  }
-  100% {
-    box-shadow: 0 0 0 7px transparent;
-  }
-}
-
-@keyframes flash {
-  0% {
-    background: var(--accent-soft);
-  }
-  100% {
-    background: transparent;
-  }
-}
-
-.anim-rise {
-  animation: rise 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-.anim-slide {
-  animation: slide-in 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-.anim-ping {
-  animation: ping-soft 1.8s ease-out infinite;
-}
-.anim-flash {
-  animation: flash 1.4s ease-out both;
+.processing-line {
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 50% 100%;
+  animation: processing-flow 2.4s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .anim-rise,
-  .anim-slide,
-  .anim-ping,
-  .anim-flash {
+  .processing-line {
     animation: none;
   }
 }

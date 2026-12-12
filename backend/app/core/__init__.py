@@ -1,1 +1,1 @@
-"""Core event routing and bounded LangGraph activation engine."""
+"""Core event routing and bounded activation engine."""

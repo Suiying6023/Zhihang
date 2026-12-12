@@ -6,7 +6,7 @@ export const cn = (...c: (string | false | null | undefined)[]) => c.filter(Bool
 
 export const STATUS_META: Record<string, { label: string; tone: string; dot: string }> = {
   open: { label: '进行中', tone: 'text-info bg-info-soft', dot: 'bg-info' },
-  running: { label: '执行中', tone: 'text-accent bg-accent-soft', dot: 'bg-accent anim-ping' },
+  running: { label: '执行中', tone: 'text-accent bg-accent-soft', dot: 'bg-accent' },
   waiting: { label: '待拍板', tone: 'text-warn bg-warn-soft', dot: 'bg-warn' },
   delivered: { label: '已交付', tone: 'text-dim bg-raised', dot: 'bg-mute' },
   cancelled: { label: '已取消', tone: 'text-mute bg-raised', dot: 'bg-mute' },
@@ -14,7 +14,6 @@ export const STATUS_META: Record<string, { label: string; tone: string; dot: str
 }
 
 export const KIND_LABEL: Record<string, string> = {
-  scouting: '岗位巡检',
   opportunity: '岗位委托',
   ingest: '材料收录',
   learning: '成长学习',
@@ -35,8 +34,8 @@ export const AUTONOMY_HINT: Record<Autonomy, string> = {
 export function StatusBadge({ status }: { status: TicketStatus | string }) {
   const m = STATUS_META[status] ?? { label: status, tone: 'text-dim bg-raised', dot: 'bg-mute' }
   return (
-    <span className={cn('inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium', m.tone)}>
-      <span className={cn('size-1.5 rounded-full', m.dot)} />
+    <span className={cn('inline-flex items-center gap-1.5 rounded-[2px] px-2 py-0.5 text-[11px] font-medium', m.tone)}>
+      <span className={cn('size-1.5 rounded-[2px]', m.dot)} />
       {m.label}
     </span>
   )
@@ -51,7 +50,7 @@ export function Tag({ children, className, title }: { children: ReactNode; class
     <span
       title={title}
       className={cn(
-        'inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-px text-[11px] text-dim',
+        'inline-flex items-center gap-1 rounded-[2px] bg-raised px-1.5 py-0.5 text-[11px] text-dim',
         className,
       )}
     >
@@ -88,15 +87,25 @@ export function ago(v: string | null | undefined) {
   return `${Math.floor(s / 86400)} 天前`
 }
 
+export function messageText(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return ''
+  for (const key of ['text', 'message', 'content', 'reply_text', 'reply', 'body']) {
+    const value = payload[key]
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return ''
+}
+
 /** 抽取一段对人类可读的摘要文本。 */
 export function digest(j: unknown): string {
   if (j == null) return ''
   if (typeof j === 'string') return j
   if (typeof j === 'object' && !Array.isArray(j)) {
     const r = j as Record<string, unknown>
-    for (const k of ['text', 'message', 'content', 'summary', 'reply', 'body', 'title']) {
-      if (typeof r[k] === 'string' && r[k]) return r[k] as string
-    }
+    const body = messageText(r)
+    if (body) return body
+    if (typeof r.summary === 'string' && r.summary) return r.summary
+    if (typeof r.title === 'string' && r.title) return r.title
     return Object.entries(r)
       .filter(([, x]) => typeof x === 'string' || typeof x === 'number')
       .map(([k, x]) => `${k}: ${x}`)
@@ -110,6 +119,8 @@ export function digest(j: unknown): string {
 
 const OUTBOX_META: Record<string, [string, string]> = {
   pending: ['待发送', 'bg-warn-soft text-warn'],
+  awaiting_manual: ['待手动发送', 'bg-warn-soft text-warn'],
+  sending: ['发送中', 'bg-info-soft text-info'],
   sent: ['已发送', 'bg-accent-soft text-accent'],
   backoff: ['429 退避', 'bg-warn-soft text-warn'],
   blocked: ['已拦截', 'bg-danger-soft text-danger'],
@@ -118,7 +129,7 @@ const OUTBOX_META: Record<string, [string, string]> = {
 
 export function OutboxBadge({ s }: { s: string }) {
   const [label, tone] = OUTBOX_META[s] ?? [s, 'bg-raised text-dim']
-  return <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium', tone)}>{label}</span>
+  return <span className={cn('rounded-[2px] px-2 py-0.5 text-[11px] font-medium', tone)}>{label}</span>
 }
 
 /** 出站行的一句话状态：退避次数 / 下次重试 / 平台回执。 */
@@ -141,7 +152,7 @@ export function outboxNote(o: OutboxRow): string {
 }
 
 export const EVENT_LABEL: Record<string, string> = {
-  hr_message: 'HR 来信', job_ingested: '岗位入库', user_drop: '投喂材料',
+  hr_message: 'HR 来信', job_ingested: '岗位入库', user_drop: '资料录入',
   fact_updated: '事实更新', interview_feedback: '面试复盘', user_decision: '用户决策',
   followup_due: '已读未回跟进',
 }
@@ -150,7 +161,7 @@ export const STAGE_LABEL: Record<string, string> = {
   screening: '初筛中', interviewing: '面试中',
 }
 
-/** 虚拟时钟等带日期的紧凑时间：MM-DD HH:mm。 */
+/** 含日期的紧凑时间。 */
 export function stamp(v: string | null | undefined) {
   const t = parseTime(v)
   if (t === null) return v ?? '—'
@@ -160,13 +171,11 @@ export function stamp(v: string | null | undefined) {
 }
 
 /** 距到期的人类可读剩余时间。 */
-export function remaining(v: string | null | undefined) {
+export function remaining(v: string | null | undefined, now = Date.now()) {
   const t = parseTime(v)
   if (t === null) return ''
-  const s = Math.round((t - Date.now()) / 1000)
-  if (s <= 0) return '已过期'
-  if (s < 3600) return `剩 ${Math.ceil(s / 60)} 分钟`
-  return `剩 ${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`
+  const minutes = Math.ceil((t - now) / 60000)
+  return minutes > 0 ? `剩余 ${minutes} 分钟` : '已过期'
 }
 
 export async function copyText(text: string): Promise<boolean> {

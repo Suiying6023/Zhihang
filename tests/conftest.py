@@ -1,37 +1,25 @@
-"""Pytest configuration ensuring Windows SelectorEventLoop compatibility with psycopg async."""
-
-import asyncio
-import selectors
-import sys
-from collections.abc import Callable, Iterator
+"""Run each scenario against an isolated PostgreSQL database."""
+from collections.abc import AsyncIterator
 from uuid import uuid4
 
-import psycopg
-import pytest
-from psycopg import sql
+import asyncpg
+import pytest_asyncio
 from sqlalchemy.engine import make_url
 
 from app.config import Settings
 
 
-def pytest_asyncio_loop_factories(
-    config: pytest.Config, item: pytest.Item
-) -> dict[str, Callable[[], asyncio.AbstractEventLoop]] | None:
-    del config, item
-    if sys.platform == "win32":
-        return {"selector": lambda: asyncio.SelectorEventLoop(selectors.SelectSelector())}
-    return None
-
-
-@pytest.fixture(scope="session")
-def test_database_url() -> Iterator[str]:
-    """Give this run its own PostgreSQL database, including the checkpointer tables."""
-    settings = Settings()
+@pytest_asyncio.fixture
+async def test_database_url() -> AsyncIterator[str]:
+    url = make_url(Settings().database_url)
     name = f"zhihang_test_{uuid4().hex}"
-    with psycopg.connect(settings.psycopg_database_url, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    admin = await asyncpg.connect(url.set(drivername="postgresql").render_as_string(
+        hide_password=False))
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
         try:
-            url = make_url(settings.database_url).set(database=name)
-            yield url.render_as_string(hide_password=False)
+            yield url.set(database=name).render_as_string(hide_password=False)
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+            await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+    finally:
+        await admin.close()

@@ -1,269 +1,180 @@
-/** 提交复盘、个人资料或岗位描述，展示关联委托的处理进度。 */
-import { useEffect, useState } from 'react'
-import { ArrowRight, Check, Loader2, Send, Sparkles } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Search, Trash2 } from 'lucide-react'
 import { api } from './api'
-import type { DropKind, DropRequest, TicketDetail, TicketSummary } from './types'
-import { KIND_LABEL, Mono, StatusBadge, Tag, cn } from './ui'
+import { TaskStatus, useProcessing } from './Processing'
+import type { DocumentHit, DocumentItem, DocumentKind, DropRequest, Notice, Role, TicketSummary } from './types'
+import { Tag, stamp } from './ui'
 
-export interface DropFlow {
-  eventId: string
-  entityId: string
-  kind: DropKind
-  title: string
-  opportunityId?: string
+const DOCUMENT_LABEL: Record<DocumentKind, string> = {
+  jd: '岗位描述', company_reg: '工商', interview_exp: '面经', debrief: '复盘', audio_transcript: '录音转写', note: '笔记',
 }
+const FIELD = 'rounded-[2px] border border-line bg-bg px-3 py-2 text-[13px]'
 
-const SAMPLE_TITLE = '嘉立创一面复盘'
-const SAMPLE_CONTENT =
-  '嘉立创一面复盘：被追问向量库索引——HNSW 与 IVFFlat 的取舍、召回率与延迟如何权衡，我答得不够扎实，需要系统补一下向量库索引。'
-
-/** 一键样例；若已有嘉立创岗位委托则自动挂到该岗位上。 */
-export function sampleDrop(tickets: TicketSummary[]): DropRequest {
-  const opp = tickets.find((t) => t.kind === 'opportunity' && t.entity_id === 'opp-jlc-ai-platform' && t.status !== 'cancelled')
-  return {
-    title: SAMPLE_TITLE,
-    content: SAMPLE_CONTENT,
-    kind: 'debrief',
-    ...(opp ? { opportunity_id: opp.entity_id } : {}),
-  }
-}
-
-const KINDS: { id: DropKind; label: string }[] = [
-  { id: 'debrief', label: '面试复盘' },
-  { id: 'profile', label: '个人履历' },
-  { id: 'jd', label: '岗位 JD' },
-]
-
-interface Props {
+export function DropView({ tickets, tick, onChanged, onNotice, role }: {
   tickets: TicketSummary[]
   tick: number
-  flow: DropFlow | null
-  onSubmit: (body: DropRequest) => Promise<boolean>
-  onOpenTicket: (id: string) => void
-}
-
-export function DropView({ tickets, tick, flow, onSubmit, onOpenTicket }: Props) {
+  onChanged: () => void
+  onNotice: (tone: Notice['tone'], text: string) => void
+  role: Role
+}) {
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
-  const [kind, setKind] = useState<DropKind>('debrief')
+  const [kind, setKind] = useState<DocumentKind | 'auto'>('auto')
   const [oppId, setOppId] = useState('')
   const [busy, setBusy] = useState(false)
+  const [deleting, setDeleting] = useState<string | null>(null)
+  const [items, setItems] = useState<DocumentItem[]>([])
+  const [hits, setHits] = useState<DocumentHit[]>([])
+  const [query, setQuery] = useState('')
+  const [error, setError] = useState('')
+  const [loaded, setLoaded] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [retryDrop, setRetryDrop] = useState<{ body: DropRequest; key: string } | null>(null)
+  const requestNumber = useRef(0)
+  const { activeTasks, startTask, finishTask } = useProcessing()
+  const opps = tickets.filter((t) => t.kind === 'opportunity')
+  const taskKey = opps.find((t) => t.entity_id === oppId)?.id ?? 'global'
+  const task = activeTasks[taskKey]
 
-  const opps = tickets.filter((t) => t.entity_type === 'opportunity' && t.kind === 'opportunity')
+  useEffect(() => {
+    let alive = true
+    api.documents().then((rows) => {
+      if (alive) { setItems(rows); setLoaded(true); setError('') }
+    }).catch((e: unknown) => {
+      if (alive) { setError(e instanceof Error ? e.message : '资料加载失败'); setLoaded(true) }
+    })
+    return () => { alive = false }
+  }, [tick, revision])
 
-  const fillSample = () => {
-    const s = sampleDrop(tickets)
-    setTitle(s.title)
-    setContent(s.content)
-    setKind('debrief')
-    setOppId(s.opportunity_id ?? '')
-  }
+  useEffect(() => {
+    const current = ++requestNumber.current
+    if (!query.trim()) { setHits([]); setSearching(false); return }
+    setSearching(true)
+    const timer = window.setTimeout(() => {
+      api.searchDocuments(query.trim()).then((rows) => {
+        if (current === requestNumber.current) { setHits(rows); setError('') }
+      }).catch((e: unknown) => {
+        if (current === requestNumber.current) setError(e instanceof Error ? e.message : '搜索失败')
+      }).finally(() => { if (current === requestNumber.current) setSearching(false) })
+    }, 250)
+    return () => { window.clearTimeout(timer); requestNumber.current++ }
+  }, [query, revision, tick])
 
   const submit = async () => {
-    if (!content.trim() || busy) return
+    if (busy || task || !content.trim()) return
     setBusy(true)
-    const ok = await onSubmit({
-      title: title.trim() || content.trim().slice(0, 24),
-      content: content.trim(),
-      kind,
-      ...(oppId ? { opportunity_id: oppId } : {}),
-    })
-    setBusy(false)
-    if (ok) {
+    startTask(taskKey, '正在保存并整理资料')
+    const body = { title: title.trim() || content.trim().slice(0, 24), content: content.trim(), opportunity_id: oppId || undefined }
+    try {
+      await api.createDocument({ ...body, kind: kind === 'auto' ? 'note' : kind, tags: kind === 'auto' ? [] : [DOCUMENT_LABEL[kind]] })
       setTitle('')
       setContent('')
-    }
+      setRevision((n) => n + 1)
+      if (kind === 'auto' || kind === 'debrief') {
+        try {
+          const dropBody = { ...body, kind: kind === 'debrief' ? 'debrief' as const : 'profile' as const }
+          const key = crypto.randomUUID()
+          const result = await api.drop(dropBody, key)
+          setRetryDrop(null)
+          if (result.deduplicated || result.status === 'done') finishTask(taskKey)
+          onNotice('ok', '资料已保存，正在整理')
+        } catch (e) {
+          setRetryDrop({ body: { ...body, kind: kind === 'debrief' ? 'debrief' : 'profile' }, key: crypto.randomUUID() })
+          finishTask(taskKey)
+          onNotice('warn', `资料已保存，整理失败。${e instanceof Error ? e.message : '请稍后重试'}`)
+        }
+      } else {
+        finishTask(taskKey)
+        onNotice('ok', '资料已保存')
+      }
+      onChanged()
+    } catch (e) {
+      finishTask(taskKey)
+      onNotice('error', e instanceof Error ? e.message : '资料保存失败')
+    } finally { setBusy(false) }
   }
 
-  return (
-    <div className="mx-auto flex w-full max-w-[760px] flex-col px-8 py-10">
-      <header className="mb-7">
-        <h1 className="text-[22px] font-semibold tracking-tight">随手投喂</h1>
-        <p className="mt-1 text-dim">丢一段复盘、履历或 JD 进来，相关委托会自行接力。</p>
-      </header>
+  const remove = async (id: string) => {
+    if (deleting || !window.confirm('删除这份资料？')) return
+    setDeleting(id)
+    try {
+      await api.deleteDocument(id)
+      setItems((rows) => rows.filter((row) => row.id !== id))
+      setHits((rows) => rows.filter((row) => row.id !== id))
+      setRevision((n) => n + 1)
+      onChanged()
+      onNotice('ok', '资料已删除')
+    } catch (e) { onNotice('error', e instanceof Error ? e.message : '删除失败') }
+    finally { setDeleting(null) }
+  }
 
-      <div className="rounded-2xl border border-line bg-panel p-5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {KINDS.map((k) => (
-            <button
-              key={k.id}
-              onClick={() => setKind(k.id)}
-              className={cn(
-                'h-7 rounded-md border px-2.5 text-[12px] transition-colors',
-                kind === k.id
-                  ? 'border-line-strong bg-raised text-fg'
-                  : 'border-transparent text-dim hover:bg-raised/60 hover:text-fg',
-              )}
-            >
-              {k.label}
-            </button>
-          ))}
-          <button
-            onClick={fillSample}
-            className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border border-line px-2.5 text-[12px] text-dim transition-colors hover:border-line-strong hover:bg-raised hover:text-fg"
-          >
-            <Sparkles className="size-3.5 text-info" strokeWidth={1.9} />
-            嘉立创一面复盘：被追问向量库索引
+  const searchingLibrary = !!query.trim()
+  const rows = searchingLibrary ? hits : items
+  const retryOrganize = async () => {
+    if (!retryDrop || busy) return
+    setBusy(true)
+    try {
+      await api.drop(retryDrop.body, retryDrop.key)
+      setRetryDrop(null)
+      onNotice('ok', '资料整理已重新提交')
+      onChanged()
+    } catch (e) { onNotice('error', e instanceof Error ? e.message : '整理重试失败') }
+    finally { setBusy(false) }
+  }
+  return <div className="mx-auto w-full max-w-[920px] px-4 py-5 sm:px-7">
+    <h1 className="mb-4 text-[18px] font-semibold">资料库</h1>
+    {role === 'owner' && <form onSubmit={(e) => { e.preventDefault(); void submit() }} className="border border-line bg-panel p-3">
+      <fieldset disabled={busy}>
+        <textarea aria-label="快速记录或粘贴资料" placeholder="快速记录 / 粘贴资料" required rows={4} maxLength={kind === 'auto' || kind === 'debrief' ? 8000 : undefined}
+          value={content} onChange={(e) => setContent(e.target.value)} className="block w-full resize-y bg-transparent text-[13px]" />
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+          <input aria-label="资料标题" placeholder="标题（可选）" maxLength={200} value={title} onChange={(e) => setTitle(e.target.value)} className={`${FIELD} min-w-32 flex-1`} />
+          <select aria-label="关联岗位" value={oppId} onChange={(e) => setOppId(e.target.value)} className={`${FIELD} max-w-full sm:max-w-60`}>
+            <option value="">关联岗位（可选）</option>
+            {opps.map((o) => <option key={o.id} value={o.entity_id}>{o.title}</option>)}
+          </select>
+          <select aria-label="资料标签" value={kind} onChange={(e) => setKind(e.target.value as DocumentKind | 'auto')} className={FIELD}>
+            <option value="auto">自动整理</option>
+            {Object.entries(DOCUMENT_LABEL).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <button disabled={busy || !!task || !content.trim()} className="rounded-[2px] bg-fg px-3 py-2 text-bg disabled:opacity-50">
+            {task ? <TaskStatus task={task} /> : busy ? '保存中…' : '保存资料'}
           </button>
         </div>
-
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          maxLength={200}
-          placeholder="标题（可选）"
-          className="mt-4 h-9 w-full rounded-lg border border-line bg-bg/50 px-3 text-[13.5px] placeholder:text-mute focus:border-line-strong"
-        />
-        <textarea
-          value={content}
-          onChange={(e) => setContent(e.target.value)}
-          rows={6}
-          maxLength={8000}
-          placeholder="写下发生了什么、被问到什么、哪里没答好……"
-          className="mt-2.5 block w-full resize-y rounded-lg border border-line bg-bg/50 px-3 py-2.5 text-[13.5px] leading-relaxed placeholder:text-mute focus:border-line-strong"
-        />
-
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-[12px] text-mute">
-            关联岗位
-            <select
-              value={oppId}
-              onChange={(e) => setOppId(e.target.value)}
-              className="h-8 max-w-[240px] rounded-lg border border-line bg-bg/50 px-2 text-[12.5px] text-fg focus:border-line-strong"
-            >
-              <option value="">不指定</option>
-              {opps.map((o) => (
-                <option key={o.id} value={o.entity_id}>
-                  {o.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            onClick={() => void submit()}
-            disabled={!content.trim() || busy}
-            className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-lg bg-fg px-4 text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {busy ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
-            投喂
-          </button>
-        </div>
-      </div>
-
-      {flow && <Linkage flow={flow} tickets={tickets} tick={tick} onOpenTicket={onOpenTicket} />}
+      </fieldset>
+    </form>}
+    <div className="mt-5 flex flex-wrap items-center gap-2 border-b border-line pb-3">
+      <label className="flex min-w-0 flex-1 items-center gap-2 border border-line bg-panel px-3">
+        <Search className="size-3.5 text-mute" />
+        <input aria-label="搜索资料" placeholder="搜索资料内容" value={query} onChange={(e) => setQuery(e.target.value)} className="h-10 min-w-0 w-full bg-transparent" />
+      </label>
+      <span className="text-[12px] text-dim">{!loaded && !searching ? '加载中…' : searching ? '搜索中…' : `${rows.length} 份`}</span>
     </div>
-  )
-}
-
-/* ---------- 联动面板：ingest → opportunity + learning ---------- */
-
-function Linkage({
-  flow,
-  tickets,
-  tick,
-  onOpenTicket,
-}: {
-  flow: DropFlow
-  tickets: TicketSummary[]
-  tick: number
-  onOpenTicket: (id: string) => void
-}) {
-  const ingest = tickets.find((t) => t.kind === 'ingest' && t.entity_id === flow.entityId)
-  const ingestDetail = useTrace(ingest?.id, tick)
-  const parsed = ingestDetail?.activations.find((a) => a.trigger_event_id === flow.eventId)
-  const feedback = parsed?.tool_calls.find((c) => c.tool === 'emit_event')
-  const target = feedback?.entity_id ?? flow.opportunityId
-  const opportunity = tickets.find((t) => t.kind === 'opportunity' && t.entity_id === target)
-  const learning = tickets.find((t) => t.kind === 'learning' && t.entity_id === 'career-growth')
-  const oppDetail = useTrace(opportunity?.id, tick)
-  const learnDetail = useTrace(flow.kind === 'debrief' ? learning?.id : undefined, tick)
-  const lanes = [
-    { name: 'ingest', label: '解析投喂', ticket: ingest, activation: parsed },
-    { name: 'opportunity', label: '记录复盘', ticket: opportunity,
-      activation: oppDetail?.activations.find((a) => a.trigger_event_id === feedback?.event_id) },
-    { name: 'learning', label: '补强计划', ticket: learning,
-      activation: learnDetail?.activations.find((a) => a.trigger_event_id === feedback?.event_id) },
-  ]
-
-  return (
-    <section className="anim-rise mt-8">
-      <div className="mb-3 flex items-center gap-2">
-        <h3 className="text-[14px] font-semibold">联动</h3>
-        <span className="flex items-center gap-1.5 text-[11.5px] text-mute">
-          <span className="size-1.5 rounded-full bg-accent anim-ping" /> 实时
-        </span>
-        <span className="ml-auto truncate text-[11.5px] text-mute">{flow.title}</span>
-      </div>
-
-      <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
-        <Lane {...lanes[0]} onOpenTicket={onOpenTicket} />
-        {flow.kind === 'debrief' && <>
-          <div className="flex items-center justify-center text-mute"><ArrowRight className="size-4" /></div>
-          <div className="flex flex-col gap-3">
-            <Lane {...lanes[1]} empty={feedback ? '未关联岗位' : '等待复盘路由'} onOpenTicket={onOpenTicket} />
-            <Lane {...lanes[2]} onOpenTicket={onOpenTicket} />
+    {error && <p role="alert" className="py-3 text-danger">{error}</p>}
+    {retryDrop && role === 'owner' && <button onClick={() => void retryOrganize()} disabled={busy} className="mt-3 text-[12px] text-accent underline disabled:opacity-50">重试整理</button>}
+    {!loaded && <p className="py-4 text-dim">加载中…</p>}
+    {loaded && !searching && rows.length === 0 && <p className="py-4 text-dim">{searchingLibrary ? '没有找到相关资料' : '暂无资料，粘贴内容即可保存。'}</p>}
+    <ul className="divide-y divide-line">
+      {rows.map((row) => {
+        const metadata = items.find((item) => item.id === row.id)
+        const linked = opps.find((opp) => opp.entity_id === metadata?.opportunity_id)
+        return <li key={row.id} className="py-3">
+          <div className="flex items-start gap-2">
+            <Tag>{DOCUMENT_LABEL[row.kind] ?? '资料'}</Tag>
+            <button type="button" onClick={() => setOpenId((cur) => cur === row.id ? null : row.id)} className="min-w-0 flex-1 text-left font-medium hover:underline">{row.title}</button>
+            {role === 'owner' && <button aria-label={`删除资料 ${row.title}`} disabled={!!deleting} onClick={() => void remove(row.id)} className="p-1 text-mute hover:text-danger disabled:opacity-40"><Trash2 className="size-3.5" /></button>}
           </div>
-        </>}
-      </div>
-    </section>
-  )
-}
-
-function useTrace(id: string | undefined, tick: number) {
-  const [detail, setDetail] = useState<TicketDetail | null>(null)
-  useEffect(() => {
-    if (!id) return
-    let alive = true
-    api.ticket(id).then((d) => alive && setDetail(d)).catch(() => undefined)
-    return () => { alive = false }
-  }, [id, tick])
-  return detail?.ticket.id === id ? detail : null
-}
-
-function Lane({ name, label, ticket: t, activation, empty, onOpenTicket }: {
-  name: string
-  label: string
-  ticket?: TicketSummary
-  activation?: TicketDetail['activations'][number]
-  empty?: string
-  onOpenTicket: (id: string) => void
-}) {
-  return (
-    <div className="rounded-xl border border-line bg-panel p-4">
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-[10.5px] tracking-[0.14em] text-mute uppercase">{name}</span>
-        <span className="text-[12.5px] font-medium">{label}</span>
-        <span className="ml-auto">
-          {!t ? null : activation ? (
-            <span className="inline-flex items-center gap-1 text-[11.5px] text-accent">
-              <Check className="size-3.5" /> 已唤醒
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 text-[11.5px] text-mute">
-              <Loader2 className="size-3.5 animate-spin" /> 等待唤醒
-            </span>
-          )}
-        </span>
-      </div>
-
-      {!t ? (
-        <p className="mt-2 text-[12.5px] text-mute">{empty ?? '等待创建委托'}</p>
-      ) : (
-        <>
-          <button
-            onClick={() => onOpenTicket(t.id)}
-            className="mt-2 block max-w-full truncate text-left text-[13px] text-fg hover:underline"
-          >
-            {t.title}
-          </button>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <StatusBadge status={t.status} />
-            <Tag>{KIND_LABEL[t.kind] ?? t.kind}</Tag>
-            <Mono className="text-mute">{activation ? '本次激活 1 次' : '本次尚未激活'}</Mono>
+          <p className={openId === row.id ? 'mt-1.5 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-dim' : 'mt-1 line-clamp-2 whitespace-pre-wrap break-words text-[12.5px] text-dim'}>{'content' in row ? row.content : row.preview}</p>
+          <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-mute">
+            {metadata?.company && <span>{metadata.company}</span>}
+            {linked && <span>{linked.title}</span>}
+            {metadata && <><span>{metadata.segment_count} 个片段</span><time dateTime={metadata.created_at}>{stamp(metadata.created_at)}</time></>}
+            {row.tags?.map((tag) => <Tag key={tag}>{tag}</Tag>)}
           </div>
-          {activation?.summary && <p className="mt-2.5 text-[12.5px] leading-relaxed text-dim">{activation.summary}</p>}
-        </>
-      )}
-    </div>
-  )
+        </li>
+      })}
+    </ul>
+  </div>
 }

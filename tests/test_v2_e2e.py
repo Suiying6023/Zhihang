@@ -1,770 +1,1263 @@
-"""Architecture guards and real PostgreSQL workflow verification."""
+"""Architecture boundaries and PostgreSQL workflows."""
 
 import ast
 import asyncio
 import json
-import re
-import tomllib
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from importlib.util import resolve_name
-from ipaddress import IPv4Network
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
-from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 
+from app import domain as d
 from app.api import create_app
 from app.config import Settings
-from app.core.llm import LlmRouter, strip_markdown_fences
-from app.core.memory import search_memory
-from app.core.tools import ActivationState, MemoryQuery
-from app.db import OutboxRow, TicketRow
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_TAILNET_HOST = str(IPv4Network("100.64.0.0/10")[1])
-CORE_DIR = REPO_ROOT / "backend" / "app" / "core"
-BACKEND_DIR = REPO_ROOT / "backend" / "app"
-FORBIDDEN_CORE_IMPORTS = (
-    "app.api",
-    "app.ports",
-    "fastapi",
-    "starlette",
-    "uvicorn",
-    "sse_starlette",
-    "mcp",
-    "mcp_recruiting",
+from app.core.decision import QUESTIONS, DecisionClient
+from app.core.dispatcher import WORK_TZ, AsyncDispatcher
+from app.core.facts import personal_fact_presentation, supersede_fact
+from app.core.materials import save_material
+from app.core.memory import search_knowledge, upsert_memory_chunk
+from app.core.policy import DecisionPlan, WorkerProposal, approved
+from app.core.scorer import RED_LINES, evaluate_stage_a, evaluate_stage_b, refresh_pools
+from app.core.tools import check_schedule
+from app.db import (
+    EventRow,
+    FactRow,
+    GuestTokenRow,
+    InterviewRow,
+    LlmLogRow,
+    MaterialRow,
+    MessageRow,
+    OpportunityRow,
+    OutboxRow,
+    SegmentRow,
+    TicketRow,
+    utcnow,
 )
+from app.domain import DeliveryReceipt
+
+Env = tuple[httpx.AsyncClient, AsyncDispatcher]
 
 
-def _extract_imports(source: str, package: str) -> set[str]:
-    tree = ast.parse(source)
-    imports: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            module = resolve_name("." * node.level + (node.module or ""), package)
-            imports.add(module)
-            imports.update(f"{module}.{alias.name}" for alias in node.names)
-    return imports
+class FakeMessagingPort:
+    def __init__(self) -> None:
+        self.rate_limited = False
+        self.sent: dict[str, DeliveryReceipt] = {}
+
+    async def send_message(
+        self, opportunity_id: str, text: str, lane: str, *, idempotency_key: str
+    ) -> DeliveryReceipt:
+        if idempotency_key not in self.sent:
+            if self.rate_limited:
+                return {"ok": False, "status_code": 429}
+            self.sent[idempotency_key] = {"ok": True, "platform_msg_id": idempotency_key}
+        return self.sent[idempotency_key]
 
 
-@pytest.mark.parametrize(("source", "expected"), [
-    ("import app.api as api", "app.api"),
-    ("from app import ports", "app.ports"),
-    ("from app.ports import mcp_channel", "app.ports.mcp_channel"),
-    ("from .. import api", "app.api"),
-    ("from ..ports import mcp_channel", "app.ports.mcp_channel"),
-    ("from . import policy", "app.core.policy"),
-])
-def test_architecture_import_forms(source: str, expected: str) -> None:
-    assert expected in _extract_imports(source, "app.core")
-
-
-def test_core_architecture_boundary() -> None:
-    """Keep HTTP and platform adapters outside the core."""
-    core_files = sorted(CORE_DIR.rglob("*.py"))
-    assert core_files, "Expected core Python modules under backend/app/core"
-
-    violations: list[str] = []
-    for path in core_files:
-        package = ".".join(path.parent.relative_to(BACKEND_DIR.parent).parts)
-        for mod in _extract_imports(path.read_text(encoding="utf-8"), package):
-            for forbidden in FORBIDDEN_CORE_IMPORTS:
-                if mod == forbidden or mod.startswith(f"{forbidden}."):
-                    violations.append(f"{path.relative_to(REPO_ROOT)} imports forbidden {mod}")
-
-    assert not violations, "Architecture boundary violated:\n" + "\n".join(violations)
-
-
-def test_non_goal_no_db_triggers() -> None:
-    for path in (REPO_ROOT / "backend").rglob("*"):
-        if path.suffix in {".py", ".sql"}:
-            source = path.read_text(encoding="utf-8")
-            assert not re.search(
-                r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\b", source, re.I,
-            ), f"Forbidden DB trigger found in {path}"
-
-
-def test_non_goal_no_sql_sandbox_or_legacy_imports() -> None:
-    config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    dependencies = config["project"]["dependencies"] + config["dependency-groups"]["dev"]
-    assert not any(re.match(r"(sqlglot|job[-_]copilot)\b", dep, re.I) for dep in dependencies)
-    for root in (BACKEND_DIR, REPO_ROOT / "mcp_recruiting"):
-        for path in root.rglob("*.py"):
-            package = ".".join(path.parent.relative_to(root.parent).parts)
-            imports = _extract_imports(path.read_text(encoding="utf-8"), package)
-            assert not {name.split(".")[0] for name in imports} & {"sqlglot", "job_copilot"}, path
-
-
-def test_product_copy() -> None:
-    paths = [*BACKEND_DIR.rglob("*.py"), *(REPO_ROOT / "frontend" / "src").rglob("*"),
-             REPO_ROOT / "frontend" / "index.html"]
-    for path in paths:
-        if path.suffix in {".py", ".ts", ".tsx", ".html"}:
-            source = re.sub(r"\s+", "", path.read_text(encoding="utf-8"))
-            for phrase in ("面试演示", "合成数据", "模型调用0次"):
-                assert phrase not in source, f"Product copy in {path}: {phrase}"
-
-
-async def _wait_until(predicate: Any, timeout: float = 5.0, interval: float = 0.05) -> Any:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        val = await predicate()
-        if val:
-            return val
-        await asyncio.sleep(interval)
-    raise AssertionError("Timed out waiting for async condition")
+@pytest.fixture
+def channel() -> FakeMessagingPort:
+    return FakeMessagingPort()
 
 
 @pytest_asyncio.fixture
-async def env(test_database_url: str) -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
-    """Spin up real FastAPI app + AsyncPostgresSaver + background dispatcher against PG16."""
-    settings = Settings(
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        database_url=test_database_url,
-        auth_trust_local=True,
-        auth_cookie_secure=False,
-        llm_primary_api_key="",
-        llm_fallback_api_key="",
-        dispatcher_poll_interval=0.04,
-        outbox_backoff_seconds=0.25,
-    )
-    app = create_app(settings)
-    async with app.router.lifespan_context(app):
-        async with app.state.database.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE TABLE activations, attentions, outbox, subscriptions, "
-                    "tickets, events, opportunities, memory_chunks, guest_tokens CASCADE"
-                )
-            )
-            for cp_table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                await conn.execute(text(f"DELETE FROM {cp_table}"))
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
-            yield http_client, app
-
-
-@pytest.mark.asyncio
-async def test_health_pgvector_and_llm_failover(env: tuple[httpx.AsyncClient, Any]) -> None:
-    client, app = env
-    async with app.state.database.engine.connect() as conn:
-        assert not (await conn.execute(text(
-            "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = 'public' AND NOT t.tgisinternal"
-        ))).all()
-    resp = await client.get("/api/health")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "ok"
-    assert body["db"] == "postgres"
-    assert body["pgvector"] is True
-    assert body["llm_primary"] == "ernie-5.5-flash"
-    assert body["llm_fallback"] == "qwen4-35b-a3b"
-    assert body["llm_mode"] == "sandbox"
-    assert body["rate_limited"] is False
-    assert body["virtual_now"]
-
-    # Verify Markdown JSON fence stripping and 3-tier failover (Primary -> Fallback -> Sandbox)
-    assert strip_markdown_fences('```json\n{"ok": true}\n```') == '{"ok": true}'
-
-    class _Mini(BaseModel):
-        value: str
-
-    failover_router = LlmRouter(
+async def env(test_database_url: str, channel: FakeMessagingPort | None) -> AsyncIterator[Env]:
+    app = create_app(
         Settings(
-            _env_file=None,  # pyright: ignore[reportCallIssue]
-            llm_primary_base_url="http://127.0.0.1:1/v1",
-            llm_primary_api_key="dead-key",
-            llm_fallback_base_url="http://127.0.0.1:2/v1",
-            llm_fallback_api_key="dead-local",
-            llm_timeout_seconds=0.5,
-        )
+            database_url=test_database_url,
+            llm_primary_api_key="",
+            llm_fallback_api_key="",
+            auth_trust_local=True,
+            proactive_min_interval_seconds=0,
+            proactive_max_interval_seconds=0,
+            decision_base_url="",
+            dispatcher_poll_interval=0.02,
+            outbox_backoff_seconds=0.3,
+        ),
+        channel,
     )
-    assert [s.name for s in failover_router.active_slots()] == ["primary", "fallback"]
-    result = await failover_router.complete_structured(
-        system_prompt="test",
-        user_payload={"q": "ping"},
-        schema=_Mini,
-        sandbox_fallback=lambda: _Mini(value="safe-sandbox"),
-    )
-    assert result.slot == "sandbox"
-    assert result.data.value == "safe-sandbox"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        yield client, app.state.dispatcher
 
 
-async def test_tool_loop_stops_after_four_steps(env: tuple[httpx.AsyncClient, Any]) -> None:
-    _, app = env
-    state = ActivationState(
-        ticket_id="bounded-tools", ticket_kind="opportunity", ticket_title="工具上限",
-        ticket_autonomy="L1", opportunity_control="agent", opportunity_text="",
-        event_id="bounded-event", event_type="fact_updated", event_payload={},
-        tool_queue=["get_timeline"] * 8, tool_calls=[], memory_hits=[], timeline=[],
-    )
-    async with app.state.database.session_factory() as session:
-        result = await app.state.worker.graph.ainvoke(state, config={"configurable": {
-            "thread_id": "bounded-tools", "session": session, "router": app.state.worker.router,
-        }})
-    assert [call["tool"] for call in result["tool_calls"]] == ["get_timeline"] * 4 + ["decide_plan"]
-    assert result["tool_queue"] == ["get_timeline"] * 4
-    assert "__interrupt__" not in result
+def open_job(autonomy: str = "L1"):
+    return {
+        "company": "测试单位",
+        "title": "研发",
+        "autonomy": autonomy,
+        "job_status": "open",
+        "body_completeness": "complete",
+        "jd_summary": "负责数据库研发。",
+        "salary_min_k": 10,
+        "recruiter_active_days": 0,
+        "p9_labels": {key: {"choice": "unstated", "confidence": 1.0} for key in QUESTIONS},
+    }
 
 
-@pytest.mark.asyncio
-async def test_native_tool_rate_limit_arguments_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = []
-
-    def completion(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        requests.append(body)
-        name = body["tools"][0]["function"]["name"]
-        assert body["tool_choice"]["function"]["name"] == name == "search_memory"
-        if len(requests) <= 6:
-            return httpx.Response(429, headers={"retry-after-ms": "1"},
-                                  json={"error": {"message": "rate limit"}})
-        args = "{}" if len(requests) == 7 else '{"query":"到岗时间"}'
-        call = {"id": "call-memory", "type": "function",
-                "function": {"name": name, "arguments": args}}
-        return httpx.Response(200, json={
-            "id": "completion-2", "object": "chat.completion", "created": 1, "model": "served",
-            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-                "role": "assistant", "content": None, "tool_calls": [call]}}],
-            "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
-        })
-
-    monkeypatch.setattr("app.core.llm.DefaultAsyncHttpxClient", lambda **opts:
-                        httpx.AsyncClient(transport=httpx.MockTransport(completion), **opts))
-    router = LlmRouter(Settings(llm_primary_base_url="http://127.0.0.1/v1",
-                                llm_primary_api_key="test", llm_fallback_base_url=""))
-    result = await router.complete_structured(
-        tool="search_memory", system_prompt="查询履历", user_payload={"text": "何时入职？"},
-        schema=MemoryQuery, sandbox_fallback=lambda: MemoryQuery(query="履历"),
-    )
-    assert len(requests) == 8 and "query" in requests[-1]["messages"][-1]["content"]
-    assert result.data.query == "到岗时间" and result.tool_call_id == "call-memory"
-    assert (result.model, result.slot) == ("served", "primary")
-    assert (result.tokens_in, result.tokens_out) == (24, 8)
+def test_approval_note_keeps_original_reply():
+    original = DecisionPlan(outcome="draft", summary="待确认", outbox_message="草拟的回复",
+                            outbox_action="reply_hr")
+    assert approved(original, "确认发送", note="内部备注").outbox_message == "草拟的回复"
+    revised = approved(original, "确认发送", reply_text="修改后的回复")
+    assert revised.outbox_message == "修改后的回复"
 
 
-@pytest.mark.asyncio
-async def test_scenario_1_async_quiet_passthrough(env: tuple[httpx.AsyncClient, Any]) -> None:
-    """202 Accepted -> SKIP LOCKED -> pgvector search_memory -> MCP sent -> 0 inbox."""
-    client, _ = env
-    entity_id = "opp-e2e-async-01"
-
-    # Seed candidate profile fact into pgvector memory_chunks
-    fact_resp = await client.post(
-        "/api/events?sync=true",
-        json={
-            "type": "fact_updated",
-            "entity_type": "fact",
-            "entity_id": "candidate-profile",
-            "dedup_key": "s1:fact:profile",
-            "payload": {"availability": "两周内可到岗", "cities": ["北京"]},
-        },
-    )
-    assert fact_resp.status_code == 202
-
-    job_resp = await client.post(
+async def create_job(
+    client: httpx.AsyncClient, autonomy: str = "L1", job: str = "job", **fields
+) -> str:
+    response = await client.post(
         "/api/events?sync=true",
         json={
             "type": "job_ingested",
             "entity_type": "opportunity",
-            "entity_id": entity_id,
-            "dedup_key": "s1:job:01",
-            "payload": {
-                "company": "星尘智能",
-                "title": "高级 Agent 后端工程师",
-                "city": "北京",
-                "salary_text": "45k-65k",
-                "jd_summary": "构建事件驱动多步 Agent 执行与状态编排平台。",
-            },
+            "entity_id": job,
+            "dedup_key": f"job:{job}",
+            "payload": {**open_job(autonomy), **fields},
         },
     )
-    assert job_resp.status_code == 202
-    ticket_id = job_resp.json()["routed_ticket_id"]
-    assert ticket_id is not None
-
-    # Truly asynchronous POST /api/events (no ?sync=true) returns 202 queued immediately
-    hr_resp = await client.post(
-        "/api/events",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": entity_id,
-            "dedup_key": "s1:hr:availability",
-            "payload": {"sender": "HR-王女士", "text": "您好，请问最快什么时候能到岗？"},
-        },
-    )
-    assert hr_resp.status_code == 202
-    hr_data = hr_resp.json()
-    assert hr_data["deduplicated"] is False
-    assert hr_data["status"] == "queued"
-
-    # Wait for background SKIP LOCKED dispatcher + MCP outbox consumer to complete
-    async def _outbox_sent() -> dict[str, Any] | None:
-        detail = (await client.get(f"/api/tickets/{ticket_id}")).json()
-        sent = [o for o in detail["outbox"] if o["action"] == "reply_hr" and o["status"] == "sent"]
-        return detail if sent else None
-
-    detail = await _wait_until(_outbox_sent)
-    assert detail["ticket"]["status"] == "open"
-    reply_act = next(a for a in detail["activations"] if a["outcome"] == "silent_reply")
-    assert any(
-        tc.get("tool") == "search_memory" and tc.get("hits", 0) >= 1
-        for tc in reply_act["tool_calls"]
-    )
-    sent_obx = next(o for o in detail["outbox"] if o["action"] == "reply_hr")
-    assert "两周内可到岗" in sent_obx["payload"]["message"]
-    assert sent_obx["receipt"]["ok"] is True
-    assert sent_obx["receipt"]["status_code"] == 200
-
-    # Quiet-First invariant: 0 inbox items created
-    assert (await client.get("/api/inbox")).json()["items"] == []
-
-    # Idempotency check
-    dup_resp = await client.post(
-        "/api/events",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": entity_id,
-            "dedup_key": "s1:hr:availability",
-            "payload": {"sender": "HR-王女士", "text": "您好，请问最快什么时候能到岗？"},
-        },
-    )
-    assert dup_resp.status_code == 202
-    assert dup_resp.json()["deduplicated"] is True
-    assert dup_resp.json()["status"] == "deduplicated"
-
-    # Companies aggregation endpoint
-    companies = (await client.get("/api/companies")).json()["items"]
-    assert any(c["company"] == "星尘智能" and len(c["outbox"]) >= 2 for c in companies)
+    assert response.status_code == 202 and response.json()["status"] == "done"
+    return response.json()["routed_ticket_id"]
 
 
-@pytest.mark.asyncio
-async def test_outbox_retry_after_delivery_rollback(env: tuple[httpx.AsyncClient, Any]) -> None:
-    """Retry a delivered message after its database transaction rolls back."""
-    client, app = env
-    dispatcher, channel = app.state.dispatcher, app.state.channel
-    await dispatcher.stop()
-    await client.post("/api/events", json={
-        "type": "job_ingested", "entity_type": "opportunity",
-        "entity_id": "opp-outbox-retry", "dedup_key": "outbox-retry:job",
-        "payload": {"company": "星尘智能", "title": "后端工程师"},
-    })
-    await dispatcher.dispatch_one()
-    async with app.state.database.session_factory() as session:
-        row = (await session.scalars(select(OutboxRow))).one()
-        row_id = row.id
-        ticket = await session.get_one(TicketRow, row.ticket_id)
-        await dispatcher.deliver(session, ticket, row)
-        receipt = row.receipt_json
-        # The platform accepted the send, but the outbox acknowledgement was not committed.
-        await session.rollback()
-    await channel.set_rate_limit(True)
-    await dispatcher.send_one()
-    async with app.state.database.session_factory() as session:
-        row = await session.get_one(OutboxRow, row_id)
-        platform = await channel.get_platform_state()
-        assert (row.status, row.receipt_json, platform["sent_messages_count"]) == (
-            "sent", receipt, 1,
-        )
+def test_core_import_boundary():
+    core = Path(__file__).resolve().parents[1] / "backend" / "app" / "core"
+    forbidden = ("app.api", "app.ports", "fastapi", "starlette", "uvicorn", "sse_starlette")
+    for path in core.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), "app.core")
+                names = [f"{base}.{a.name}" for a in node.names]
+            elif isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            else:
+                continue
+            for name in names:
+                assert not name.startswith(forbidden), (path, name)
 
 
-@pytest.mark.asyncio
-async def test_scenario_2_checkpoint_interrupt_and_resume(
-    env: tuple[httpx.AsyncClient, Any],
-) -> None:
-    """Interview invite triggers LangGraph interrupt() -> PG checkpoint -> resume."""
-    client, app = env
-    entity_id = "opp-e2e-checkpoint-02"
-
-    job = (
-        await client.post(
+async def test_quiet_reply_and_fact_sources(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    for source, value in (("self_stated", "两周内可到岗"), ("hr_said", "入职日可商议")):
+        res = await client.post(
             "/api/events?sync=true",
-            json={
-                "type": "job_ingested",
-                "entity_type": "opportunity",
-                "entity_id": entity_id,
-                "dedup_key": "s2:job:01",
-                "payload": {"company": "MiniMax", "title": "Agent 基础设施工程师"},
-            },
-        )
-    ).json()
-    ticket_id = job["routed_ticket_id"]
-
-    # Inject interview scheduling HR message -> triggers LangGraph interrupt()
-    inv = await client.post(
-        "/api/events?sync=true",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": entity_id,
-            "dedup_key": "s2:hr:interview",
-            "payload": {"sender": "MiniMax HR", "text": "周二下午三点方便技术一面吗？"},
-        },
-    )
-    assert inv.status_code == 202
-
-    inbox = (await client.get("/api/inbox")).json()["items"]
-    assert len(inbox) == 1
-    card = inbox[0]
-    assert card["kind"] == "need_decision"
-    assert card["status"] == "open"
-    assert card["checkpoint_thread_id"]
-    assert "确认周二 15:00" in card["options"]
-
-    # Verify real checkpoint row persisted in PostgreSQL checkpoints table
-    async with app.state.database.engine.connect() as conn:
-        cp_cnt = (
-            await conn.execute(
-                text("SELECT count(*) FROM checkpoints WHERE thread_id = :tid"),
-                {"tid": card["checkpoint_thread_id"]},
-            )
-        ).scalar_one()
-    assert cp_cnt >= 1
-
-    detail_waiting = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    assert detail_waiting["ticket"]["status"] == "waiting"
-
-    # Resolve -> Command(resume=...) from real Postgres checkpoint
-    url = f"/api/inbox/{card['id']}/resolve"
-    choice = {"decision": "确认周二 15:00", "note": "已空出日程"}
-    responses = await asyncio.gather(client.post(url, json=choice), client.post(url, json=choice))
-    assert sorted(r.status_code for r in responses) == [200, 409]
-    res = next(r for r in responses if r.status_code == 200)
-    res_data = res.json()
-    assert res_data["ok"] is True
-    assert res_data["ticket_status"] == "open"
-    assert res_data["activation_id"] is not None
-
-    detail_resumed = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    assert detail_resumed["ticket"]["status"] == "open"
-    assert detail_resumed["ticket"]["open_attentions"] == 0
-    resumed = next(a for a in detail_resumed["activations"] if a["id"] == res_data["activation_id"])
-    assert resumed["model"] == "" and resumed["tokens_in"] == resumed["tokens_out"] == 0
-    assert resumed["tool_calls"] == [{"tool": "resume_checkpoint", "decision": choice["decision"],
-                                     "thread_id": card["checkpoint_thread_id"]}]
-    [confirm_obx] = [o for o in detail_resumed["outbox"] if o["action"] == "confirm_decision"]
-    assert confirm_obx["status"] == "sent"
-    assert confirm_obx["receipt"]["ok"] is True
-    assert "周二 15:00 我可以参加面试" in confirm_obx["payload"]["message"]
-
-    # Earlier versions copied the interrupted activation's trace and usage onto the resume row.
-    async with app.state.database.engine.begin() as conn:
-        await conn.execute(text("""
-            UPDATE activations a SET model = prior.model, tokens_in = 13, tokens_out = 7,
-                tool_calls_json = prior.tool_calls_json || ((a.tool_calls_json -> 0) - 'thread_id')
-            FROM activations prior WHERE a.id = :id AND prior.trigger_event_id = :original
-        """), {"id": resumed["id"], "original": inv.json()["event_id"]})
-    await app.state.database.init()
-    upgraded = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    assert upgraded["activations"] == detail_resumed["activations"]
-
-
-@pytest.mark.asyncio
-async def test_scenario_3_cross_ticket_context_broadcast(
-    env: tuple[httpx.AsyncClient, Any],
-) -> None:
-    """/api/drop debrief -> ingest emits interview_feedback -> wakes opp + learning."""
-    client, app = env
-    opp_id = "opp-jlc-ai-platform"
-
-    seeded = await client.post("/api/demo/seed")
-    assert seeded.status_code == 200
-    initial = (await client.get("/api/tickets")).json()["items"]
-    opp_ticket_id = next(t["id"] for t in initial
-                         if t["entity_id"] == opp_id and "嘉立创" in t["title"])
-
-    drop_resp = await client.post(
-        "/api/drop?sync=true",
-        json={
-            "title": "嘉立创一面复盘",
-            "content": (
-                "今天嘉立创一面整体不错，但面试官深挖了向量库 HNSW 索引原理和召回调优，"
-                "感觉向量库基础比较薄弱。"
-            ),
-            "kind": "debrief",
-            "opportunity_id": opp_id,
-        },
-    )
-    assert drop_resp.status_code == 202
-
-    tickets = (await client.get("/api/tickets")).json()["items"]
-    learning_tkt = next(t for t in tickets if t["kind"] == "learning")
-    ingest_tkt = next(t for t in tickets if t["kind"] == "ingest")
-    assert ingest_tkt["status"] == "delivered"
-    assert ingest_tkt["entity_id"] == drop_resp.json()["entity_id"]
-    ingest = (await client.get(f"/api/tickets/{ingest_tkt['id']}")).json()
-    source = next(a for a in ingest["activations"]
-                  if a["trigger_event_id"] == drop_resp.json()["event_id"])
-    feedback = next(tc["event_id"] for tc in source["tool_calls"] if tc["tool"] == "emit_event")
-
-    opp_detail = (await client.get(f"/api/tickets/{opp_ticket_id}")).json()
-    assert any(a["trigger_event_id"] == feedback for a in opp_detail["activations"])
-
-    learn_detail = (await client.get(f"/api/tickets/{learning_tkt['id']}")).json()
-    assert any(s["mode"] == "context" for s in learn_detail["subscriptions"])
-    assert any(
-        a["trigger_event_id"] == feedback and a["outcome"] == "learning_plan"
-        and "向量库" in a["summary"]
-        for a in learn_detail["activations"]
-    )
-
-    # Verify study plan persisted into pgvector memory_chunks and retrievable via <=>
-    async with app.state.database.session_factory() as session:
-        hits = await search_memory(session, "向量库速通计划", scope="learning", limit=3)
-    assert any("向量库" in h["title"] for h in hits)
-    assert hits[0]["title"] == learn_detail["attentions"][0]["title"]
-    assert len(hits[0]["title"]) <= 40
-    assert hits[0]["content"] == learn_detail["attentions"][0]["prompt"]
-
-
-@pytest.mark.asyncio
-async def test_scenario_4_control_backoff_clock_and_cancel(
-    env: tuple[httpx.AsyncClient, Any],
-) -> None:
-    """control=human, 429 backoff retry, +24h max-1 followup, cancelled ignores late."""
-    client, _ = env
-    opp_id = "opp-e2e-controls-04"
-
-    job = (
-        await client.post(
-            "/api/events?sync=true",
-            json={
-                "type": "job_ingested",
-                "entity_type": "opportunity",
-                "entity_id": opp_id,
-                "dedup_key": "s4:job:01",
-                "payload": {"company": "深思考", "title": "大模型后端工程师"},
-            },
-        )
-    ).json()
-    ticket_id = job["routed_ticket_id"]
-
-    # 1) control=human prevents automatic outbound reply
-    patch_human = await client.patch(
-        f"/api/tickets/{ticket_id}/control",
-        json={"control": "human"},
-    )
-    assert patch_human.status_code == 200
-    assert patch_human.json()["opportunity"]["control"] == "human"
-
-    before_outbox = len((await client.get(f"/api/tickets/{ticket_id}")).json()["outbox"])
-    await client.post(
-        "/api/events?sync=true",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": opp_id,
-            "dedup_key": "s4:hr:under-human",
-            "payload": {"sender": "HR", "text": "方便发下最新简历和到岗时间吗？"},
-        },
-    )
-    detail_human = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    assert len(detail_human["outbox"]) == before_outbox
-    assert any(a["outcome"] == "human_controlled" for a in detail_human["activations"])
-
-    # 2) Switch back to agent + enable 429 -> outbox enters backoff -> recovers when disabled
-    await client.patch(f"/api/tickets/{ticket_id}/control", json={"control": "agent"})
-    rl_on = await client.post("/api/sim/rate-limit", json={"enabled": True})
-    assert rl_on.status_code == 200 and rl_on.json()["rate_limited"] is True
-
-    await client.post(
-        "/api/events?sync=true",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": opp_id,
-            "dedup_key": "s4:hr:rate-limited",
-            "payload": {"sender": "HR", "text": "你目前大概多久可以到岗？"},
-        },
-    )
-    detail_rl = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    backoff_obx = next(o for o in detail_rl["outbox"] if o["action"] == "reply_hr")
-    assert backoff_obx["status"] == "backoff"
-    assert backoff_obx["retry_count"] >= 1
-    assert backoff_obx["scheduled_after"] is not None
-
-    rl_off = await client.post("/api/sim/rate-limit", json={"enabled": False})
-    assert rl_off.status_code == 200 and rl_off.json()["rate_limited"] is False
-
-    async def _recovered() -> bool:
-        d = (await client.get(f"/api/tickets/{ticket_id}")).json()
-        return any(o["id"] == backoff_obx["id"] and o["status"] == "sent" for o in d["outbox"])
-
-    assert await _wait_until(_recovered)
-
-    # 3) Advance virtual clock +24h -> max 1 followup_24h; second +24h triggers 0
-    clk1 = await client.post("/api/sim/clock?sync=true", json={"hours": 24})
-    assert clk1.status_code == 200
-    assert len(clk1.json()["triggered_event_ids"]) == 1
-
-    clk2 = await client.post("/api/sim/clock?sync=true", json={"hours": 24})
-    assert clk2.status_code == 200
-    assert len(clk2.json()["triggered_event_ids"]) == 0
-
-    detail_clk = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    followups = [o for o in detail_clk["outbox"] if o["action"] == "followup_24h"]
-    assert len(followups) == 1
-    assert followups[0]["status"] == "sent"
-
-    # 4) Cancel ticket -> late HR message recorded in timeline (status=ignored), 0 new activations
-    acts_before_cancel = len(detail_clk["activations"])
-    await client.patch(f"/api/tickets/{ticket_id}/control", json={"status": "cancelled"})
-    late_resp = await client.post(
-        "/api/events?sync=true",
-        json={
-            "type": "hr_message",
-            "entity_type": "opportunity",
-            "entity_id": opp_id,
-            "dedup_key": "s4:hr:late-after-cancel",
-            "payload": {"sender": "HR", "text": "不好意思刚看到消息，还能聊吗？"},
-        },
-    )
-    assert late_resp.status_code == 202
-    detail_cancel = (await client.get(f"/api/tickets/{ticket_id}")).json()
-    assert len(detail_cancel["activations"]) == acts_before_cancel
-    late_ev = next(
-        e for e in detail_cancel["events"] if e["dedup_key"] == "s4:hr:late-after-cancel"
-    )
-    assert late_ev["status"] == "ignored"
-
-
-@pytest.mark.asyncio
-async def test_scenario_5_guest_token_auth_and_revocation(
-    env: tuple[httpx.AsyncClient, Any],
-) -> None:
-    """External IP -> 401; guest token -> read/run OK, admin 403; revoked -> 401."""
-    client, app = env
-    ext_headers = {"X-Forwarded-For": "203.0.113.42"}
-    tailnet_headers = {"X-Forwarded-For": TEST_TAILNET_HOST}
-
-    # External anonymous request -> 401
-    me_ext = await client.get("/api/auth/me", headers=ext_headers)
-    assert me_ext.status_code == 200
-    assert me_ext.json() == {
-        "authenticated": False,
-        "role": "anonymous",
-        "local_trusted": False,
-    }
-    assert (await client.get("/api/tickets", headers=ext_headers)).status_code == 401
-
-    # Tailnet 100.64.0.0/10 trusted as owner when AUTH_TRUST_LOCAL=true
-    me_tail = await client.get("/api/auth/me", headers=tailnet_headers)
-    assert me_tail.json() == {"authenticated": True, "role": "owner", "local_trusted": True}
-
-    # Owner issues 24h guest token
-    created = await client.post(
-        "/api/auth/guest-tokens",
-        json={"label": "字节面试官临时访问", "ttl_hours": 24},
-    )
-    assert created.status_code == 200
-    tok_data = created.json()
-    guest_token = tok_data["token"]
-    token_id = tok_data["id"]
-
-    # External guest can read workbench and trigger demo events, but gets 403 on admin endpoints
-    guest_headers = {**ext_headers, "Authorization": f"Bearer {guest_token}"}
-    assert (await client.get("/api/auth/me", headers=guest_headers)).json()["role"] == "guest"
-    assert (await client.get("/api/tickets", headers=guest_headers)).status_code == 200
-    assert (
-        await client.post(
-            "/api/events",
-            headers=guest_headers,
             json={
                 "type": "fact_updated",
                 "entity_type": "fact",
-                "entity_id": "guest-check",
-                "dedup_key": "s5:guest:evt",
-                "payload": {"note": "guest rehearsal"},
+                "entity_id": "profile",
+                "dedup_key": source,
+                "payload": {"predicate": "availability", "value": value, "source_kind": source},
             },
         )
-    ).status_code == 202
-    assert (await client.get("/api/auth/guest-tokens", headers=guest_headers)).status_code == 403
-    assert (
-        await client.post(
-            "/api/auth/guest-tokens",
-            headers=guest_headers,
-            json={"label": "unauthorized", "ttl_hours": 1},
+        assert res.status_code == 202
+    msg = {"platform_msg_id": "platform-1", "sender": "HR", "text": "多久能到岗？"}
+    url = "/api/opportunities/job/inbound"
+    response = await client.post(url, json=msg)
+    assert response.status_code == 202 and response.json()["status"] == "queued"
+    assert (await client.post(url, json=msg)).json()["event_id"] == response.json()["event_id"]
+    assert await dispatcher.wait_for_idle()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    history = detail["messages"]
+    assert any(m["text"] == msg["text"] and m["direction"] == "inbound" for m in history)
+    assert [m["sent_at"] for m in history] == sorted(m["sent_at"] for m in history)
+    [reply] = [row for row in detail["outbox"] if row["action"] == "reply_hr"]
+    assert reply["status"] == "sent" and "两周内可到岗" in reply["payload"]["message"]
+    assert "inbound:job:platform-1" in {e["dedup_key"] for e in detail["events"]}
+    assert detail["attentions"] == []
+    async with dispatcher.db.session_factory() as session:
+        facts = await session.execute(
+            select(FactRow.source_kind, FactRow.value).filter_by(
+                subject="profile", predicate="availability"
+            )
         )
-    ).status_code == 403
-
-    # Separate external client tests cookie login + immediate revocation
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://test") as guest_client:
-        login_resp = await guest_client.post(
-            "/api/auth/login",
-            headers=ext_headers,
-            json={"password_or_token": guest_token},
+        assert dict(facts.all()) == {"self_stated": "两周内可到岗", "hr_said": "入职日可商议"}
+        incoming = (await session.scalars(select(MessageRow).filter_by(direction="inbound"))).one()
+        assert (incoming.text, incoming.sender, incoming.platform_msg_id) == (
+            msg["text"],
+            msg["sender"],
+            msg["platform_msg_id"],
         )
-        assert login_resp.status_code == 200
-        assert login_resp.json()["role"] == "guest"
-        cookie = login_resp.headers["set-cookie"].lower()
-        assert all(flag in cookie for flag in ("httponly", "secure", "samesite=lax", "path=/"))
-        assert 0 < int(cookie.split("max-age=")[1].split(";")[0]) <= 24 * 3600
-        assert (await guest_client.get("/api/tickets", headers=ext_headers)).status_code == 200
-        assert (
-            await guest_client.get("/api/auth/guest-tokens", headers=ext_headers)
-        ).status_code == 403
-
-        # Owner revokes token -> immediately 401 for both Bearer and Cookie
-        rev = await client.delete(f"/api/auth/guest-tokens/{token_id}")
-        assert rev.status_code == 200
-        assert rev.json()["revoked_at"] is not None
-        assert (await client.get("/api/tickets", headers=guest_headers)).status_code == 401
-        assert (await guest_client.get("/api/tickets", headers=ext_headers)).status_code == 401
-        await guest_client.post("/api/auth/logout")
+        outgoing = await session.scalars(select(MessageRow.text).filter_by(direction="outbound"))
+        assert reply["payload"]["message"] in outgoing.all()
 
 
-@pytest.mark.asyncio
-async def test_demo_seed_idempotent_with_learning_and_pgvector(
-    env: tuple[httpx.AsyncClient, Any],
-) -> None:
-    client, app = env
-    first = await client.post("/api/demo/seed")
-    assert first.status_code == 200
-    assert first.json()["seeded"] is True
-    assert len(first.json()["ticket_ids"]) == 3
+@pytest.mark.parametrize("decision", ["确认发送", "暂不发送"])
+async def test_atomic_approval(env: Env, decision: str):
+    client, _ = env
+    tid = await create_job(client, "L0")
+    url = f"/api/tickets/{tid}"
+    before = (await client.get(url)).json()
+    [card] = before["attentions"]
+    assert (before["ticket"]["status"], card["status"], before["outbox"]) == ("waiting", "open", [])
+    draft = card["evidence"]["draft"]["outbox_message"]
+    resolve = f"/api/inbox/{card['id']}/resolve"
+    replies = await asyncio.gather(
+        *(client.post(resolve, json={"decision": decision}) for _ in range(2))
+    )
+    assert sorted(r.status_code for r in replies) == [200, 409]
+    after = (await client.get(url)).json()
+    assert (after["ticket"]["status"], after["attentions"][0]["status"]) == ("open", "resolved")
+    [event] = [e for e in after["events"] if e["type"] == "user_decision"]
+    assert event["payload"]["decision"] == decision
+    assert [row["payload"]["message"] for row in after["outbox"]] == (
+        [draft] if decision == "确认发送" else []
+    )
 
+
+async def test_debrief_routes_to_job_and_learning(env: Env):
+    client, _ = env
+    tid = await create_job(client)
+    res = await client.post(
+        "/api/drop?sync=true",
+        json={
+            "opportunity_id": "job",
+            "kind": "debrief",
+            "title": "一面复盘",
+            "content": "索引原理没答好",
+        },
+    )
+    assert res.status_code == 202 and res.json()["status"] == "done"
     tickets = (await client.get("/api/tickets")).json()["items"]
-    assert len(tickets) == 3
-    assert any(t["kind"] == "learning" for t in tickets)
-    assert len((await client.get("/api/inbox")).json()["items"]) == 1
+    learn = next(t["id"] for t in tickets if t["kind"] == "learning")
+    study = (await client.get(f"/api/tickets/{learn}")).json()
+    [card] = study["attentions"]
+    assert card["kind"] == "deliverable" and "索引" in card["prompt"]
+    await client.post(
+        "/api/events?sync=true",
+        json={
+            "type": "fact_updated",
+            "entity_type": "fact",
+            "entity_id": "profile",
+            "dedup_key": "fact",
+            "payload": {"city": "北京"},
+        },
+    )
+    later = (await client.get(f"/api/tickets/{learn}")).json()
+    assert later["activations"] == study["activations"]
+    source = card["evidence"]["trigger_event_id"]
+    job = (await client.get(f"/api/tickets/{tid}")).json()
+    assert any(a["trigger_event_id"] == source for a in job["activations"])
 
-    async with app.state.database.session_factory() as session:
-        hits = await search_memory(session, "什么时候能到岗", limit=2)
-    assert hits and "两周内可到岗" in hits[0]["content"]
 
-    second = await client.post("/api/demo/seed")
-    assert second.status_code == 200
-    assert second.json()["seeded"] is False
-    assert len(second.json()["ticket_ids"]) == 3
+async def test_backoff_and_takeover(env: Env, channel: FakeMessagingPort):
+    client, dispatcher = env
+    channel.rate_limited = True
+    tid = await create_job(client)
+    url = f"/api/tickets/{tid}"
+    [row] = (await client.get(url)).json()["outbox"]
+    assert row["status"] == "backoff" and row["retry_count"] >= 1 and row["scheduled_after"]
+    channel.rate_limited = False
+    async with asyncio.timeout(5):
+        while not channel.sent:
+            await asyncio.sleep(0.03)
+    assert (await client.patch(url + "/control", json={"control": "human"})).status_code == 200
+    incoming = await client.post(
+        "/api/events",
+        json={
+            "type": "hr_message",
+            "entity_type": "opportunity",
+            "entity_id": "job",
+            "dedup_key": "channel-1",
+            "payload": {"message": "是否方便沟通？"},
+        },
+    )
+    assert incoming.status_code == 202
+    assert await dispatcher.wait_for_idle()
+    detail = (await client.get(url)).json()
+    assert detail["activations"][0]["outcome"] == "human_controlled"
+    assert [r["status"] for r in detail["outbox"]] == ["sent"]
+    async with dispatcher.db.session_factory() as session:
+        assert await session.scalar(select(MessageRow.text).filter_by(direction="inbound")) == (
+            "是否方便沟通？"
+        )
 
 
-async def test_proxy_trust_uses_socket_peer(env: tuple[httpx.AsyncClient, Any]) -> None:
-    local, app = env
-    public = "203.0.113.42"
-    transport = httpx.ASGITransport(app=app, client=(public, 45000))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as remote:
-        for header in ("X-Forwarded-For", "X-Real-IP"):
-            for address in ("127.0.0.1", "::1", TEST_TAILNET_HOST):
-                response = await remote.get("/api/tickets", headers={header: address})
-                assert response.status_code == 401
-    for chain in ("127.0.0.1, 203.0.113.42", "bad-address", ""):
-        response = await local.get("/api/tickets", headers={"X-Forwarded-For": chain})
-        assert response.status_code == 401
-    conflict = {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": public}
-    assert (await local.get("/api/tickets", headers=conflict)).status_code == 401
-    tailnet = {"X-Real-IP": TEST_TAILNET_HOST}
-    assert (await local.get("/api/tickets", headers=tailnet)).status_code == 200
-    app.state.settings.auth_trust_local = False
-    assert (await local.get("/api/tickets", headers=tailnet)).status_code == 401
+@pytest.mark.parametrize("channel", [None])
+async def test_manual_receipt(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    [row] = (await client.get(f"/api/tickets/{tid}")).json()["outbox"]
+    assert row["status"] == "awaiting_manual"
+    async with dispatcher.db.session_factory() as session:
+        assert not (await session.scalars(select(MessageRow))).all()
+    url = f"/api/outbox/{row['id']}/mark-sent"
+    ack = {"platform_msg_id": "sent-1", "sent_at": "2026-01-02T01:02:03Z"}
+    for _ in range(2):
+        result = await client.post(url, json=ack)
+        assert result.status_code == 200 and result.json()["status"] == "sent"
+    async with dispatcher.db.session_factory() as session:
+        sent = (await session.scalars(select(MessageRow))).one()
+        assert (sent.direction, sent.text, sent.platform_msg_id, sent.sent_at.second) == (
+            "outbound",
+            row["payload"]["message"],
+            "sent-1",
+            3,
+        )
+
+
+async def test_materials_schedule_and_guest_defaults(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    async with dispatcher.db.session_factory.begin() as session:
+        assert not await session.scalar(
+            text("SELECT EXISTS(SELECT FROM pg_trigger WHERE NOT tgisinternal)")
+        )
+        opp = await session.get_one(OpportunityRow, "job")
+        opp.dossier_notes = "待确认面试轮次"
+        session.add(InterviewRow(opportunity_id="job", scheduled_at=utcnow(), round_label="一面"))
+        version = await save_material(session, "job", "resume", 1, "初稿")
+        assert await save_material(session, "job", "resume", 1, "终稿", "sent") == version
+    async with dispatcher.db.session_factory.begin() as session:
+        with pytest.raises(ValueError, match="已发送"):
+            await save_material(session, "job", "resume", 1, "覆盖")
+        assert await save_material(session, "job", "resume", 2, "新版本") != version
+        assert (await session.get_one(MaterialRow, version)).content == "终稿"
+        assert await session.scalar(select(InterviewRow.round_label)) == "一面"
+    assert (await client.get(f"/api/tickets/{tid}")).json()["opportunity"]["dossier_notes"] == (
+        "待确认面试轮次"
+    )
+    url = "/api/auth/guest-tokens"
+    guest = (await client.post(url, json={"label": "访客"})).json()
+    created = datetime.fromisoformat(guest["created_at"])
+    lifetime = datetime.fromisoformat(guest["expires_at"]) - created
+    assert abs(lifetime - timedelta(minutes=30)) < timedelta(seconds=1)
+    assert (guest["llm_calls_used"], guest["llm_calls_limit"]) == (0, 60)
+    custom = (await client.post(url, json={"label": "多人共用", "llm_calls_limit": 150})).json()
+    assert custom["llm_calls_limit"] == 150
+    async with dispatcher.db.session_factory() as session:
+        assert (await session.get_one(GuestTokenRow, custom["id"])).llm_calls_limit == 150
+    for minutes in (4, 1441):
+        invalid = await client.post(url, json={"label": "访客", "ttl_minutes": minutes})
+        assert invalid.status_code == 422
+
+
+@pytest.mark.parametrize("control", [{"status": "cancelled"}, {"autonomy": "L0"}])
+async def test_planning_releases_transaction(env: Env, monkeypatch: pytest.MonkeyPatch, control):
+    client, dispatcher = env
+    tid = await create_job(client)
+    await dispatcher.stop()
+    entered, release = asyncio.Event(), asyncio.Event()
+    complete = dispatcher.worker.router.complete_structured
+
+    async def pause(**kwargs):
+        entered.set()
+        await release.wait()
+        return await complete(**kwargs)
+
+    monkeypatch.setattr(dispatcher.worker.router, "complete_structured", pause)
+    for msg in ("第一条", "第二条"):
+        await client.post("/api/opportunities/job/inbound", json={"text": msg})
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(dispatcher.dispatch_one())
+        await entered.wait()
+        assert not await dispatcher.dispatch_one()
+        async with dispatcher.db.session_factory.begin() as session:
+            claimed = await session.scalar(
+                select(EventRow).filter_by(status="processing").with_for_update(nowait=True)
+            )
+            assert claimed and claimed.payload_json["text"] == "第一条"
+            assert not await session.scalar(
+                text(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() "
+                    "AND state='idle in transaction' AND pid<>pg_backend_pid())"
+                )
+            )
+        assert (await client.patch(f"/api/tickets/{tid}/control", json=control)).status_code == 200
+        release.set()
+    assert await dispatcher.dispatch_one()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    assert len(detail["outbox"]) == 1
+    if "autonomy" in control:
+        assert detail["ticket"]["status"] == "waiting" and len(detail["attentions"]) == 1
+    else:
+        assert detail["ticket"]["status"] == "cancelled" and len(detail["activations"]) == 1
+
+
+async def test_drop_idempotency(env: Env, monkeypatch: pytest.MonkeyPatch):
+    client, dispatcher = env
+    await dispatcher.stop()
+    payload = {"title": "档案", "content": "更新档案", "kind": "profile"}
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    monkeypatch.setattr("app.api.utcnow", lambda: now)
+
+    async def drop(key=None):
+        result = await client.post(
+            "/api/drop", json=payload, headers={"Idempotency-Key": key} if key else {}
+        )
+        assert result.status_code == 202
+        return result.json()["event_id"]
+
+    explicit = await drop("request-1")
+    first = await drop()
+    assert await drop() == first
+    now += timedelta(minutes=2)
+    assert await drop() != first and await drop("request-1") == explicit
+    async with dispatcher.db.session_factory() as session:
+        assert (await session.get_one(EventRow, explicit)).dedup_key == "drop:request-1"
+
+
+async def test_recover_processing_event(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    await dispatcher.stop()
+    async with dispatcher.db.session_factory.begin() as session:
+        await session.execute(
+            update(EventRow)
+            .filter_by(dedup_key="job:job")
+            .values(status="processing", claim_until=utcnow() - timedelta(seconds=1))
+        )
+    assert await dispatcher.dispatch_one()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    assert detail["events"][0]["status"] == "done"
+    assert len(detail["activations"]) == len(detail["outbox"]) == 1
+
+
+async def test_rate_limit_exhaustion(env: Env, channel: FakeMessagingPort):
+    client, dispatcher = env
+    tid = await create_job(client)
+    await dispatcher.stop()
+    dispatcher.settings.outbox_backoff_seconds = 0
+    await client.post(
+        "/api/events",
+        json={
+            "type": "fact_updated",
+            "entity_type": "fact",
+            "entity_id": "profile",
+            "dedup_key": "fact",
+            "payload": {
+                "predicate": "availability",
+                "value": "可按通知期到岗",
+                "source_kind": "self_stated",
+            },
+        },
+    )
+    assert await dispatcher.dispatch_one()
+    channel.rate_limited = True
+    for _ in range(2):
+        await client.post("/api/opportunities/job/inbound", json={"text": "方便到岗吗？"})
+        assert await dispatcher.dispatch_one()
+        for _ in range(5):
+            assert await dispatcher.send_one()
+        assert not await dispatcher.send_one()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    blocked = [r for r in detail["outbox"] if r["status"] == "blocked"]
+    assert len(blocked) == 2 and all(r["retry_count"] == 5 for r in blocked)
+    [card] = detail["attentions"]
+    assert (card["kind"], card["status"], card["options"]) == ("blocked", "open", ["已手动处理"])
+    assert set(card["evidence"]["outbox_ids"]) == {r["id"] for r in blocked}
+
+
+async def test_followup_scan(env: Env, monkeypatch: pytest.MonkeyPatch):
+    client, dispatcher = env
+    for job in ("a", "b", "replied", "human", "cancelled", "recent", "sent"):
+        await create_job(client, job=job)
+    await dispatcher.stop()
+    dispatcher.settings.daily_proactive_limit = 1
+    now = datetime(2026, 1, 2, 0, 59, tzinfo=UTC)
+    monkeypatch.setattr("app.core.dispatcher.utcnow", lambda: now)
+    async with dispatcher.db.session_factory.begin() as session:
+        await session.execute(update(MessageRow).values(sent_at=now - timedelta(days=1)))
+        await session.execute(
+            update(MessageRow).filter_by(opportunity_id="recent").values(sent_at=now)
+        )
+        (await session.get_one(OpportunityRow, "human")).control = "human"
+        await session.execute(
+            update(TicketRow).filter_by(entity_id="cancelled").values(status="cancelled")
+        )
+        await session.execute(
+            update(OutboxRow)
+            .where(OutboxRow.payload_json["opportunity_id"].astext == "sent")
+            .values(action="followup_24h", receipt_json={"sent_at": now.isoformat()})
+        )
+        session.add(
+            MessageRow(
+                opportunity_id="replied", sender="HR", text="收到", direction="inbound", sent_at=now
+            )
+        )
+    assert await dispatcher.scan_followups() == 0
+    now += timedelta(minutes=1)
+    assert await dispatcher.scan_followups() == 0
+    dispatcher.settings.daily_proactive_limit = 2
+    assert sum(await asyncio.gather(dispatcher.scan_followups(), dispatcher.scan_followups())) == 1
+    assert await dispatcher.dispatch_one() and await dispatcher.send_one()
+    now += timedelta(hours=10)
+    assert await dispatcher.scan_followups() == 0
+    now += timedelta(hours=14)
+    dispatcher.settings.daily_proactive_limit = 1
+    assert await dispatcher.scan_followups() == 1
+    dispatcher.settings.daily_proactive_limit = 10
+    async with dispatcher.db.session_factory.begin() as session:
+        await session.execute(
+            update(MessageRow).filter_by(opportunity_id="recent").values(sent_at=now)
+        )
+        keys = await session.scalars(select(EventRow.dedup_key).filter_by(type="followup_due"))
+        assert set(keys) == {"followup-24h:a:r1", "followup-24h:b:r1"}
+    assert await dispatcher.scan_followups() == 0
+
+
+async def test_shared_auth_and_guest_quota(test_database_url: str):
+    password = "test-owner"
+    app = create_app(Settings(
+        database_url=test_database_url,
+        auth_trust_local=False,
+        auth_owner_password=password,
+    ))
+    login_url = "/api/auth/login"
+    verify_url = "/api/auth/verify"
+    quota_url = "/api/auth/consume-guest-quota"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.0.2.10", 1234)),
+            base_url="https://test",
+        ) as client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as local,
+    ):
+        assert (await client.get(verify_url)).status_code == 401
+        assert (await client.post(login_url, json={"password_or_token": password})).is_success
+        verify = await client.get(verify_url)
+        assert verify.status_code == 204 and verify.content == b""
+        assert verify.headers["X-Auth-Role"] == "owner"
+        assert verify.headers["X-Guest-Token-Id"] == ""
+        assert (await client.get("/api/auth/me")).json()["guest_quota"] is None
+
+        guest = (await client.post("/api/auth/guest-tokens", json={"label": "访客"})).json()
+        token_id = guest["id"]
+        async with app.state.database.session_factory.begin() as session:
+            (await session.get_one(GuestTokenRow, token_id)).llm_calls_limit = 1
+        assert (await client.post(login_url, json={"password_or_token": guest["token"]})).is_success
+        verify = await client.get(verify_url)
+        assert verify.status_code == 204 and verify.content == b""
+        assert verify.headers["X-Auth-Role"] == "guest"
+        assert verify.headers["X-Guest-Token-Id"] == token_id
+        assert (await client.get("/api/auth/me")).json()["guest_quota"] == {
+            "used": 0, "limit": 1, "remaining": 1,
+        }
+
+        payload = {"token_id": token_id}
+        assert (await client.post(quota_url, json=payload)).status_code == 403
+        consumed = await local.post(quota_url, json=payload)
+        quota = {"used": 1, "limit": 1, "remaining": 0}
+        assert consumed.status_code == 200 and consumed.json() == {"allowed": True, **quota}
+        assert (await client.get("/api/auth/me")).json()["guest_quota"] == quota
+        exhausted = await local.post(quota_url, json=payload)
+        assert exhausted.status_code == 429
+        assert exhausted.json() == {"detail": "访客模型调用额度已用完或口令已失效"}
+
+
+async def test_stream_revocation_and_silent_control(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    token = (await client.post("/api/auth/guest-tokens", json={"label": "访客"})).json()
+    headers = {"Authorization": f"Bearer {token['token']}"}
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        stream = group.create_task(client.get("/api/stream", headers=headers))
+        while not dispatcher.stream.subscribers:
+            await asyncio.sleep(0.01)
+        await client.patch(f"/api/tickets/{tid}/control", json={"control": "human"})
+        await client.delete(f"/api/auth/guest-tokens/{token['id']}")
+    assert stream.result().status_code == 200 and "event: update" in stream.result().text
+    assert "summary" not in stream.result().text
+    assert (await client.get("/api/stream", headers=headers)).status_code == 401
+
+
+async def test_send_releases_transaction(env: Env, channel: FakeMessagingPort, monkeypatch):
+    client, dispatcher = env
+    await dispatcher.stop()
+    await client.post(
+        "/api/events",
+        json={
+            "type": "job_ingested",
+            "entity_type": "opportunity",
+            "entity_id": "job",
+            "dedup_key": "job",
+            "payload": open_job(),
+        },
+    )
+    assert await dispatcher.dispatch_one()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def send(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return {"ok": True, "platform_msg_id": "ack"}
+
+    monkeypatch.setattr(channel, "send_message", send)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(dispatcher.send_one())
+        await entered.wait()
+        assert not await dispatcher.send_one()
+        async with dispatcher.db.session_factory.begin() as session:
+            row = (await session.scalars(select(OutboxRow).with_for_update(nowait=True))).one()
+            assert row.status == "sending"
+            tid = row.ticket_id
+            assert not await session.scalar(
+                text(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() "
+                    "AND state='idle in transaction' AND pid<>pg_backend_pid())"
+                )
+            )
+        assert (
+            await client.patch(f"/api/tickets/{tid}/control", json={"control": "human"})
+        ).is_success
+        release.set()
+    async with dispatcher.db.session_factory() as session:
+        assert await session.scalar(select(OutboxRow.status)) == "sent"
+        assert await session.scalar(select(MessageRow.platform_msg_id)) == "ack"
+
+
+async def test_knowledge_snapshot_and_preparation(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    body = "索引选择要解释原因。\n\n复盘时比较执行计划。"
+    middle = body.index("复盘")
+    doc = await client.post(
+        "/api/documents",
+        json={
+            "kind": "audio_transcript",
+            "title": "面试录音",
+            "opportunity_id": "job",
+            "content": body,
+            "tags": ["数据库"],
+            "source_ref": "录音一",
+            "audio_spans": [
+                {
+                    "char_start": middle,
+                    "char_end": len(body),
+                    "audio_start_ms": 1200,
+                    "audio_end_ms": 4500,
+                }
+            ],
+        },
+    )
+    assert doc.status_code == 201 and doc.json()["segment_count"] == 2
+    await client.post(
+        "/api/documents",
+        json={
+            "kind": "company_reg",
+            "title": "登记记录",
+            "company": "测试单位",
+            "content": "登记主体与签约主体待核对。",
+        },
+    )
+    now = utcnow() + timedelta(days=1)
+    async with dispatcher.db.session_factory.begin() as session:
+        opp = await session.get_one(OpportunityRow, "job")
+        opp.jd_summary = "维护 PostgreSQL 索引"
+        opp.dossier_notes = "确认当班要求"
+        session.add(
+            FactRow(
+                subject="profile", predicate="技能", value="PostgreSQL", source_kind="self_stated"
+            )
+        )
+        session.add(
+            FactRow(
+                subject="profile",
+                predicate="内部自评",
+                value="私有评级",
+                source_kind="user_judgment",
+            )
+        )
+        await upsert_memory_chunk(
+            session,
+            scope="learning",
+            entity_id="study",
+            title="索引",
+            content="通过执行计划复查索引选择",
+        )
+        for i in range(16):
+            session.add(
+                MessageRow(
+                    opportunity_id="job",
+                    direction="inbound" if i % 2 else "outbound",
+                    sender=str(i),
+                    text=f"原文 {i}",
+                    sent_at=now + timedelta(minutes=i),
+                )
+            )
+    async with dispatcher.db.session_factory() as session:
+        spans = list(
+            await session.scalars(
+                select(SegmentRow)
+                .filter_by(document_id=doc.json()["document_id"])
+                .order_by(SegmentRow.seq)
+            )
+        )
+        assert all(body[s.char_start : s.char_end] == s.content for s in spans)
+        assert (spans[1].audio_start_ms, spans[1].audio_end_ms) == (1200, 4500)
+        hits = await search_knowledge(session, "PostgreSQL 索引")
+        assert {"memory", "audio_transcript", "fact"} <= {h["kind"] for h in hits}
+        ticket = await session.get_one(TicketRow, tid)
+        event = (await session.scalars(select(EventRow).filter_by(type="job_ingested"))).one()
+        state = await dispatcher.worker.snapshot(session, ticket, event)
+        assert [m["text"] for m in state.context["messages"]] == [f"原文 {i}" for i in range(1, 16)]
+        assert state.context["dossier_notes"] == "确认当班要求"
+    prep = await client.post("/api/opportunities/job/prep")
+    assert prep.status_code == 201 and prep.json()["kind"] == "deliverable"
+    pack = prep.json()["evidence"]["prep"]
+    assert (
+        pack["requirements"][0]["fact_ids"]
+        and pack["company_checks"]
+        and pack["practice_questions"]
+    )
+    assert "私有评级" not in str(pack)
+    job = (await client.get(f"/api/tickets/{tid}")).json()["opportunity"]
+    notes = job["dossier_notes"]
+    assert "PostgreSQL" in notes and "确认当班要求" in notes
+    assert (
+        '"requirements"' not in notes and 3 <= len(notes.split("岗前准备：")[1].splitlines()) <= 5
+    )
+    interview = {"scheduled_at": now.isoformat(), "round_label": "一面"}
+    url = "/api/opportunities/job/interviews"
+    assert (await client.post(url, json=interview)).json()["evidence"]["prep"]["interview"][
+        "round_label"
+    ] == "一面"
+    assert (await client.post(url, json=interview)).status_code == 409
+
+
+@pytest.mark.parametrize("autonomy", ["L1", "L2"])
+async def test_confirmed_invitation_creates_preparation(env: Env, autonomy):
+    client, dispatcher = env
+    tid = await create_job(client, autonomy)
+    stamp = utcnow() + timedelta(days=2)
+    await client.post(
+        "/api/opportunities/job/inbound",
+        json={
+            "text": "能参加面试吗？",
+            "round_label": "技术面",
+            "scheduled_at": stamp.isoformat(),
+        },
+    )
+    assert await dispatcher.wait_for_idle()
+    if autonomy == "L1":
+        [card] = (await client.get("/api/inbox?status=open")).json()["items"]
+        assert "确认约面" in card["options"]
+        assert (
+            await client.post(f"/api/inbox/{card['id']}/resolve", json={"decision": "确认约面"})
+        ).is_success
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    [prep] = [a["evidence"]["prep"] for a in detail["attentions"] if a["kind"] == "deliverable"]
+    assert datetime.fromisoformat(prep["interview"]["scheduled_at"]) == stamp
+    assert detail["outbox"][0]["action"] == "confirm_interview"
+
+
+def use_test_model(dispatcher: AsyncDispatcher, monkeypatch: pytest.MonkeyPatch, respond):
+    settings = dispatcher.settings
+    settings.llm_primary_base_url = "http://127.0.0.1/v1"
+    settings.llm_primary_api_key = "test"
+    settings.llm_primary_model = "test"
+    settings.llm_fallback_base_url = ""
+
+    def endpoint(request):
+        msg = respond(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "completion",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if "tool_calls" in msg else "stop",
+                        "message": {"role": "assistant", **msg},
+                    }
+                ],
+            },
+        )
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(endpoint), **kwargs)
+
+    monkeypatch.setattr("app.core.llm.DefaultAsyncHttpxClient", client)
+
+
+def tool_reply(name, args):
+    return {
+        "tool_calls": [
+            {
+                "type": "function",
+                "id": "call",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+        ]
+    }
+
+
+async def test_model_tools_and_merged_approval(env: Env, monkeypatch):
+    client, dispatcher = env
+    tid = await create_job(client, "L2")
+    interview = {"scheduled_at": "2027-02-04T14:00:00+08:00", "round_label": "技术面"}
+    assert (await client.post("/api/opportunities/job/interviews", json=interview)).is_success
+    steps = [
+        (
+            "update_dossier",
+            {"note": "岗位要求轮班", "hr_fact_predicate": "工作安排", "hr_fact_value": "需要轮班"},
+        ),
+        ("check_schedule", {"date_hint": interview["scheduled_at"]}),
+        ("search_knowledge", {"query": "工作安排"}),
+        ("search_knowledge", {"query": "面试准备"}),
+    ]
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) <= len(steps):
+            return tool_reply(*steps[len(calls) - 1])
+        assert "tools" not in request
+        return {
+            "content": json.dumps(
+                {
+                    "summary": "收到邀请",
+                    "reply_draft": "我接受报价",
+                    "background_brief": "需要确认薪资和日程",
+                }
+            )
+        }
+
+    use_test_model(dispatcher, monkeypatch, respond)
+    url = "/api/opportunities/job/inbound"
+    await client.post(url, json={"text": "需要轮班，方便面试吗？", **interview})
+    assert await dispatcher.wait_for_idle() and len(calls) == 5
+    schedule = json.loads(calls[2]["messages"][-1]["content"])
+    assert schedule["available"] is False and schedule["interviews"]
+    dispatcher.settings.llm_primary_api_key = ""
+    await client.post(url, json={"text": "期望薪资是多少？"})
+    assert await dispatcher.wait_for_idle()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    [card] = [a for a in detail["attentions"] if a["kind"] == "need_decision"]
+    assert card["evidence"]["prior_requests"] and card["evidence"]["background_brief"]
+    assert any(
+        f["value"] == "需要轮班" and f["source_kind"] == "hr_said"
+        for f in card["evidence"]["background_brief"]["facts"]
+    )
+    assert len(detail["outbox"]) == 1 and "岗位要求轮班" in detail["opportunity"]["dossier_notes"]
+    reply = "请先提供职责范围，我会在了解后答复。"
+    result = await client.post(f"/api/inbox/{card['id']}/resolve", json={"reply_text": reply})
+    assert result.status_code == 200
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    assert detail["outbox"][0]["payload"]["message"] == reply
+
+
+async def test_guest_budget_follows_feedback(env: Env, monkeypatch):
+    client, dispatcher = env
+    await create_job(client)
+    guest = (await client.post("/api/auth/guest-tokens", json={"label": "访客"})).json()
+    async with dispatcher.db.session_factory.begin() as session:
+        (await session.get_one(GuestTokenRow, guest["id"])).llm_calls_limit = 1
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return tool_reply("emit_feedback", {"weak_topics": ["索引"]})
+
+    use_test_model(dispatcher, monkeypatch, respond)
+    headers = {"Authorization": f"Bearer {guest['token']}"}
+    data = {"kind": "debrief", "opportunity_id": "job", "content": "索引解释不清"}
+    replies = await asyncio.gather(
+        *(
+            client.post("/api/drop", headers=headers, json={**data, "title": title})
+            for title in ("一面", "二面")
+        )
+    )
+    assert all(r.status_code == 202 for r in replies) and await dispatcher.wait_for_idle()
+    assert len(calls) == 1
+    async with dispatcher.db.session_factory() as session:
+        assert (await session.get_one(GuestTokenRow, guest["id"])).llm_calls_used == 1
+        derived = list(await session.scalars(select(EventRow).filter_by(type="interview_feedback")))
+        assert len(derived) == 2 and all(event.guest_token_id == guest["id"] for event in derived)
+
+
+async def test_json_repair_uses_guest_quota(env: Env, monkeypatch):
+    client, dispatcher = env
+    guest = (await client.post("/api/auth/guest-tokens", json={"label": "额度"})).json()
+    async with dispatcher.db.session_factory.begin() as session:
+        (await session.get_one(GuestTokenRow, guest["id"])).llm_calls_limit = 3
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 2:
+            assert "summary" in request["messages"][-1]["content"]
+            return {"content": '说明如下：\n```json\n{"summary":"已修复"}\n```\n以上是结果。'}
+        return {"content": '{"reply_draft":"缺字段"}'}
+
+    use_test_model(dispatcher, monkeypatch, respond)
+
+    async def complete():
+        return await dispatcher.worker.router.complete_structured(
+            schema=WorkerProposal,
+            system_prompt="整理",
+            user_payload={},
+            tools={},
+            history=[],
+            sandbox_fallback=lambda: WorkerProposal(summary="离线"),
+            guest_token_id=guest["id"],
+        )
+
+    first = await complete()
+    assert isinstance(first.data, WorkerProposal) and first.data.summary == "已修复"
+    assert (await complete()).slot == "sandbox"
+    assert len(calls) == 3
+    async with dispatcher.db.session_factory() as session:
+        logs = list(await session.scalars(select(LlmLogRow)))
+    assert any(row.purpose == "repair" and not row.ok for row in logs)
+    assert any(row.slot == "sandbox" for row in logs)
+
+
+def outgoing(tid: str, key: str, lane: str) -> OutboxRow:
+    return OutboxRow(
+        ticket_id=tid,
+        action="reply_hr",
+        lane=lane,
+        idempotency_key=key,
+        payload_json={"opportunity_id": "job", "message": key},
+    )
+
+
+async def test_unknown_send_never_retries(env: Env, channel: FakeMessagingPort, monkeypatch):
+    client, dispatcher = env
+    tid = await create_job(client)
+    await dispatcher.stop()
+    async with dispatcher.db.session_factory.begin() as session:
+        session.add_all([outgoing(tid, key, "reactive") for key in ("first", "second")])
+
+    async def timeout(*args, **kwargs):
+        raise OSError("回执中断")
+
+    monkeypatch.setattr(channel, "send_message", timeout)
+    assert await dispatcher.send_one() and await dispatcher.send_one()
+    assert not await dispatcher.send_one()
+    detail = (await client.get(f"/api/tickets/{tid}")).json()
+    rows = [r for r in detail["outbox"] if r["status"] == "blocked"]
+    assert len(rows) == 2
+    assert all(
+        r["receipt"] == {"ok": False, "outcome": "unknown", "reason": "OSError"} for r in rows
+    )
+    [card] = detail["attentions"]
+    assert set(card["evidence"]["outbox_ids"]) == {r["id"] for r in rows}
+
+
+async def test_native_p9_cache(env: Env):
+    _, dispatcher = env
+    calls = []
+
+    def respond(req: httpx.Request):
+        body = json.loads(req.content)
+        calls.append(body)
+        assert req.url.path == "/v1/decisions" and req.headers["Authorization"] == "Bearer test"
+        assert set(body["questions"]) == set(QUESTIONS) and len(QUESTIONS) == 21
+        answers = {k: {"choice": "unstated", "confidence": 1} for k in QUESTIONS}
+        answers["fresh_grad"] = {"choice": "reject", "confidence": 0.84}
+        answers["education"] = {"choice": "master", "confidence": 0.85}
+        return httpx.Response(200, json={
+            "answers": answers,
+            "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+        })
+
+    cfg = Settings(
+        decision_base_url="https://decision.test/v1",
+        decision_api_key="test",
+        decision_model="test-model",
+    )
+    client = DecisionClient(cfg, httpx.MockTransport(respond))
+    for version in ("v1", "v1", "v2"):
+        labels = await client.labels(dispatcher.db.session_factory, "job", version, "研发", version)
+        assert labels["fresh_grad"]["choice"] == "unclear"
+        assert labels["education"]["choice"] == "master"
+    assert len(calls) == 2
+    async with dispatcher.db.session_factory() as session:
+        logs = list(await session.scalars(select(LlmLogRow).filter_by(
+            model="test-model", purpose="decision")))
+    assert len(logs) == 2 and all(
+        (row.tokens_in, row.tokens_out) == (12, 6) for row in logs
+    )
+
+
+async def test_scoring_gap_cards_and_views(env: Env):
+    client, dispatcher = env
+    labels = open_job()["p9_labels"]
+    for key, value in (
+        ("fresh_grad", "accept"),
+        ("role", "ai_app"),
+        ("primary", "development"),
+        ("stage", "building"),
+        ("schedule", "two_days_off"),
+    ):
+        labels[key] = {"choice": value, "confidence": 1}
+    fields = {**open_job(), "jd_summary": "Python", "salary_min_k": 12, "p9_labels": labels}
+    job = d.JobFields.model_validate(fields)
+    today = utcnow().date()
+    assert evaluate_stage_a(job, labels) == []
+    assert evaluate_stage_b(job, labels, {"Python"}, today)[0] == 100
+    for key, (values, reason) in RED_LINES.items():
+        assert reason in evaluate_stage_a(job, {**labels, key: {"choice": sorted(values)[0]}})
+    risky = job.model_copy(
+        update={
+            "founded_date": today,
+            "registered_capital_wan": 50,
+            "jd_summary": "Python 前端 后端 算法 运维",
+        }
+    )
+    score, parts, flags, _ = evaluate_stage_b(
+        risky, {**labels, "mismatch": {"noul": 0.9}}, {"Python"}, today
+    )
+    assert (score, parts["risk_penalty"], len(flags)) == (70, -30, 2)
+    for key, city in (("a", "成都"), ("z", "苏州")):
+        await create_job(
+            client,
+            job=key,
+            city=city,
+            registered_capital_wan=200,
+            channel_user_id="recruiter",
+            recruiter_name="招聘",
+            **fields,
+        )
+    async with dispatcher.db.session_factory.begin() as session:
+        await refresh_pools(session, shortlist_size=1)
+    company = (await client.get("/api/companies")).json()["items"][0]
+    assert company["organization"]["registered_capital_wan"] == 200
+    assert [(r["id"], r["pool_bucket"]) for r in company["opportunities"]] == [
+        ("z", "top150"),
+        ("a", "gap_pool"),
+    ]
+    [card] = (await client.get("/api/gap-cards")).json()["items"]
+    assert card["skill_key"] == "Python" and card["unlock_count"] == 1
+    result = await client.post(f"/api/gap-cards/{card['id']}/decide", json={"decision": "parked"})
+    assert result.json()["decision"] == "parked"
+
+
+async def test_opportunity_pool_follow_label_and_company_filters(env: Env):
+    client, _dispatcher = env
+    await create_job(client, job="pool-a", company="搜索甲公司", title="后端工程师")
+    await create_job(client, job="pool-b", company="搜索乙公司", title="测试工程师")
+    page = (await client.get("/api/opportunities", params={"page": 1, "page_size": 1})).json()
+    assert page["total"] == 2 and len(page["items"]) == 1
+    search = (await client.get("/api/opportunities", params={"q": "甲公司"})).json()
+    assert search["total"] == 1 and search["items"][0]["id"] == "pool-a"
+    follow = await client.post("/api/opportunities/pool-a/follow")
+    assert follow.status_code == 200 and follow.json()["entity_id"] == "pool-a"
+    repeated = await client.post("/api/opportunities/pool-a/follow")
+    assert repeated.json()["id"] == follow.json()["id"]
+    label = await client.post("/api/opportunities/pool-a/label")
+    assert label.status_code == 200 and label.json()["id"] == "pool-a"
+    companies = (await client.get("/api/companies", params={"q": "甲公司", "limit": 1})).json()
+    assert [company["company"] for company in companies["items"]] == ["搜索甲公司"]
+    interaction = (await client.get(
+        "/api/companies", params={"q": "甲公司", "filter": "interaction", "limit": 1}
+    )).json()
+    assert [company["company"] for company in interaction["items"]] == ["搜索甲公司"]
+
+
+async def test_guest_permissions_and_default_screening(env: Env):
+    client, _dispatcher = env
+    await create_job(client, job="guest-job")
+    guest = (await client.post("/api/auth/guest-tokens", json={"label": "权限验收"})).json()
+    headers = {"Authorization": f"Bearer {guest['token']}"}
+    assert (await client.get("/api/facts", headers=headers)).status_code == 200
+    assert (await client.get("/api/documents", headers=headers)).status_code == 200
+    assert (await client.get("/api/opportunities", headers=headers)).status_code == 200
+    label = await client.post("/api/opportunities/guest-job/label", headers=headers)
+    assert label.status_code == 200
+    assert (await client.delete("/api/facts/missing", headers=headers)).status_code == 403
+    assert (await client.patch("/api/screening-rules", headers=headers, json={})).status_code == 403
+    assert (await client.post("/api/jobharbor/sync", headers=headers, json={})).status_code == 403
+    assert d.ScreeningRules().require_open_job is False
+    assert d.ScreeningRules().check_active_days is False
+
+
+async def test_jobharbor_sync_accepts_empty_owner_body(env: Env):
+    client, _dispatcher = env
+    response = await client.post("/api/jobharbor/sync", json={})
+    assert response.status_code != 422
+
+
+async def test_screening_rules_patch_recomputes_pool(env: Env):
+    client, _dispatcher = env
+    fields = open_job()
+    fields["p9_labels"]["labor_relation"] = {
+        "choice": "outsourced", "confidence": 1.0,
+    }
+    await create_job(client, job="rules-job", **fields)
+    before = (await client.get("/api/opportunities")).json()
+    assert before["counts"]["passed"] == 0
+    saved = await client.get("/api/screening-rules")
+    assert saved.json()["exclude_outsourced"] is True
+    result = await client.patch("/api/screening-rules", json={"exclude_outsourced": False})
+    assert result.status_code == 200
+    assert result.json()["rules"]["exclude_outsourced"] is False
+    assert result.json()["passed_count"] == result.json()["total_count"] == 1
+    assert (await client.get("/api/screening-rules")).json()["exclude_outsourced"] is False
+    after = (await client.get("/api/opportunities")).json()
+    assert after["counts"]["passed"] == 1
+
+
+async def test_fact_revision_invalidates_only_drafts(env: Env):
+    client, dispatcher = env
+    await create_job(client)
+    source = "完成接口联调，高度依赖 AI，面试前需补强。"
+    presentation = personal_fact_presentation(source)
+    assert (
+        "AI 辅助" in presentation["public_summary"] and "补强" not in presentation["public_summary"]
+    )
+    async with dispatcher.db.session_factory.begin() as session:
+        old = FactRow(subject="self", predicate="项目", value=source, source_kind="self_stated")
+        session.add(old)
+        await session.flush()
+        draft = await save_material(
+            session, "job", "resume", 1, "完成接口联调", cited_fact_ids=[old.id]
+        )
+        sent = await save_material(session, "job", "greeting", 1, "完成接口联调", "sent", [old.id])
+        with pytest.raises(ValueError, match="协作边界"):
+            await save_material(
+                session, "job", "resume", 2, "全程独立手写", cited_fact_ids=[old.id]
+            )
+        new = await supersede_fact(session, old.id, "与 AI 协作完成联调及验证", skills=["Python"])
+        assert old.superseded_by == new.id
+        for fid in (old.id, "missing"):
+            with pytest.raises(ValueError, match="引用"):
+                await save_material(session, "job", "resume", 2, "草案", cited_fact_ids=[fid])
+        assert (await session.get_one(MaterialRow, draft)).status == "stale"
+        assert (await session.get_one(MaterialRow, sent)).status == "sent"
+    assert [f["id"] for f in (await client.get("/api/facts")).json()["items"]] == [new.id]
+
+
+async def test_profile_document_interview_and_model_log_routes(env: Env):
+    client, dispatcher = env
+    tid = await create_job(client)
+    created_fact = await client.post(
+        "/api/facts",
+        json={
+            "predicate": "工作偏好",
+            "value": "优先双休团队",
+            "skills": ["沟通"],
+        },
+    )
+    assert created_fact.status_code == 201
+    fact_id = created_fact.json()["id"]
+    assert (await client.delete(f"/api/facts/{fact_id}")).json() == {"ok": True}
+
+    created_doc = await client.post(
+        "/api/documents",
+        json={
+            "kind": "note",
+            "title": "检索笔记",
+            "content": "PostgreSQL 索引与查询计划。",
+            "tags": ["数据库"],
+        },
+    )
+    assert created_doc.status_code == 201
+    doc_id = created_doc.json()["document_id"]
+    listed = (await client.get("/api/documents")).json()["items"]
+    assert listed[0]["id"] == doc_id and listed[0]["preview"].startswith("PostgreSQL")
+    assert (
+        await client.get(
+            "/api/documents/search",
+            params={
+                "q": "PostgreSQL 索引",
+            },
+        )
+    ).json()["items"]
+    assert (await client.delete(f"/api/documents/{doc_id}")).json() == {"ok": True}
+
+    await client.post("/api/drop?sync=true", json={
+        "kind": "profile", "title": "到岗安排", "content": "确认录用后一周内可以到岗。",
+    })
+    async with dispatcher.db.session_factory() as session:
+        profile_fact = await session.scalar(select(FactRow).filter_by(
+            subject="self", predicate="到岗安排", source_kind="self_stated"))
+        assert profile_fact is not None and profile_fact.value == "确认录用后一周内可以到岗。"
+
+    stamp = (utcnow() + timedelta(days=2)).isoformat()
+    await client.post(
+        "/api/opportunities/job/interviews",
+        json={
+            "scheduled_at": stamp,
+            "round_label": "技术一面",
+        },
+    )
+    interview = (await client.get("/api/interviews")).json()["items"][0]
+    assert interview["ticket_id"] == tid and interview["round_label"] == "技术一面"
+    job = (await client.get(f"/api/tickets/{tid}")).json()["opportunity"]
+    assert job["stage"] == "interviewing"
+    async with dispatcher.db.session_factory() as session:
+        assert not (
+            await check_schedule(
+                session, (datetime.fromisoformat(stamp) + timedelta(minutes=30)).isoformat()
+            )
+        )["available"]
+        assert (
+            await check_schedule(
+                session, (datetime.fromisoformat(stamp) + timedelta(minutes=61)).isoformat()
+            )
+        )["available"]
+
+    async with dispatcher.db.session_factory.begin() as session:
+        session.add(
+            LlmLogRow(
+                model="unit-model",
+                slot="primary",
+                purpose="chat",
+                tokens_in=11,
+                tokens_out=7,
+                latency_ms=20,
+                ok=True,
+                summary="结构化回复已生成",
+            )
+        )
+    logs = (await client.get("/api/model-logs", params={"model": "unit-model"})).json()
+    assert logs["summary"]["total_tokens"] == 18 and logs["items"][0]["model"] == "unit-model"
+
+
+async def test_proactive_spacing_and_daily_limit(env: Env, channel: FakeMessagingPort, monkeypatch):
+    client, dispatcher = env
+    tid = await create_job(client)
+    await dispatcher.stop()
+    now = utcnow() + timedelta(seconds=1)
+    monkeypatch.setattr("app.core.dispatcher.utcnow", lambda: now)
+    dispatcher.settings.proactive_min_interval_seconds = 120
+    dispatcher.settings.proactive_max_interval_seconds = 120
+    async with dispatcher.db.session_factory.begin() as session:
+        first = outgoing(tid, "first", "proactive")
+        second = outgoing(tid, "second", "proactive")
+        session.add_all([first, second])
+    assert await dispatcher.send_one() and await dispatcher.send_one()
+    async with dispatcher.db.session_factory.begin() as session:
+        assert (await session.get_one(OutboxRow, first.id)).status == "sent"
+        assert (await session.get_one(OutboxRow, second.id)).scheduled_after == now + timedelta(
+            seconds=120
+        )
+        session.add(outgoing(tid, "reply", "reactive"))
+    assert await dispatcher.send_one() and "reply" in channel.sent
+    now += timedelta(seconds=120)
+    send = channel.send_message
+
+    async def limited(opportunity_id, text, lane, *, idempotency_key):
+        if lane == "proactive":
+            return {"ok": False, "reason": "daily_limit", "status_code": 429}
+        return await send(opportunity_id, text, lane, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(channel, "send_message", limited)
+    async with dispatcher.db.session_factory.begin() as session:
+        third = outgoing(tid, "third", "proactive")
+        session.add(third)
+    assert await dispatcher.send_one()
+    async with dispatcher.db.session_factory.begin() as session:
+        due = (await session.get_one(OutboxRow, second.id)).scheduled_after
+        assert due == (await session.get_one(OutboxRow, third.id)).scheduled_after
+        assert due and due.astimezone(WORK_TZ) == (
+            now.astimezone(WORK_TZ) + timedelta(days=1)
+        ).replace(hour=9, minute=0, second=0, microsecond=0)
+        session.add(outgoing(tid, "daily-reply", "reactive"))
+    assert await dispatcher.send_one() and "daily-reply" in channel.sent

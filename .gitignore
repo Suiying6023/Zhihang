@@ -16,22 +16,12 @@ build/
 !.env.example
 
 # Frontend (managed separately)
+frontend/node_modules/
 node_modules/
-*.tsbuildinfo
+frontend/dist/
 
 # IDE & OS
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-
-# Local instructions and runtime data
-AGENTS.md
-*.db
-*.db-*
-*.sqlite*
-*.log
-logs/
-runtime/
-tmp/
-temp/

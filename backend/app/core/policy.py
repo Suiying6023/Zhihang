@@ -1,25 +1,53 @@
-"""Apply ticket autonomy rules and translate user decisions into outbound actions."""
-from typing import Any, Literal
+"""Apply authorization and turn approved text into a delivery plan."""
+
+from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from app import domain as d
+from app.core.facts import PERSONAL_SUBJECTS, outward_error
+from app.core.tools import INTERVIEW, ActivationState
 
-INTERVIEW = ("面试", "一面", "二面", "三面", "终面", "约面", "约一下", "安排时间", "技术面")
-COMMITMENT = ("薪资", "谈薪", "期望薪", "报价", "offer", "签约", "承诺", "年包", "期权")
-TOPICS = ("向量库", "pgvector", "RAG", "分布式", "索引", "LangGraph", "PostgreSQL", "并发")
+SALARY_OFFER = (
+    "薪",
+    "报价",
+    "offer",
+    "签约",
+    "年包",
+    "期权",
+    "待遇",
+    "工资",
+    "入职协议",
+    "salary",
+    "compensation",
+)
+PROMISE = (
+    "承诺",
+    "保证",
+    "可以加班",
+    "搬迁",
+    "出差",
+    "担保",
+    "长期驻场",
+    "接受调岗",
+    "我答应",
+)
 
 
-class StudyPlan(BaseModel):
-    title: str = Field(min_length=1, max_length=40)
-    exercise: str = Field(min_length=1)
+class WorkerProposal(BaseModel):
+    summary: str = Field(min_length=1)
+    reply_draft: str = ""
+    need_human: bool = False
+    question: str = ""
+    background_brief: str = ""
+    suggested_options: list[str] = Field(default_factory=list)
+    notes_update: str = ""
+    proposed_interview_at: str | None = None
 
 
 class DecisionPlan(BaseModel):
-    outcome: Literal[
-        "silent_reply", "escalate_attention", "confirm_decision", "initialized",
-        "human_controlled", "debrief_broadcast", "learning_plan", "followup_sent", "noted",
-    ]
+    outcome: str
     summary: str
     next_ticket_status: d.TicketStatus = d.TicketStatus.OPEN
     requires_approval: bool = False
@@ -30,102 +58,186 @@ class DecisionPlan(BaseModel):
     attention_title: str | None = None
     attention_prompt: str | None = None
     attention_options: list[str] = Field(default_factory=list)
+    background_brief: dict[str, Any] = Field(default_factory=dict)
+    interview_at: datetime | None = None
 
 
-def topics(payload: dict[str, Any]) -> list[str]:
-    body = f"{payload.get('title', '')} {payload.get('content', '')}".lower()
-    return payload.get("weak_topics") or [t for t in TOPICS if t.lower() in body] or ["系统设计"]
+def interview_reply(stamp: datetime) -> str:
+    return f"我可以参加 {stamp:%Y-%m-%d %H:%M}（UTC+8）的面试。"
 
 
-def slot_of(message: str) -> str:
-    if "周二" in message and any(t in message for t in ("三点", "15:00", "15点")):
-        return "周二 15:00"
-    return message
+def personal_facts(state: ActivationState) -> list[dict[str, Any]]:
+    return [
+        f
+        for f in state.context["facts"]
+        if f["subject"] in PERSONAL_SUBJECTS
+        and f["source_kind"] in (d.FactSourceKind.SELF_STATED, d.FactSourceKind.VERIFIED_EVIDENCE)
+    ]
 
 
-def approval(plan: DecisionPlan, title: str, prompt: str, options: list[str]) -> DecisionPlan:
-    return plan.model_copy(update=dict(
-        outcome="escalate_attention", requires_approval=True,
-        next_ticket_status=d.TicketStatus.WAITING,
-        attention_kind=d.AttentionKind.NEED_DECISION, attention_title=title,
-        attention_prompt=prompt, attention_options=options, summary=f"待确认：{title}",
-    ))
-
-
-def decide(kind: str, event: str, payload: dict[str, Any], title: str, autonomy: str, control: str,
-           hits: list[dict[str, Any]], schedule: dict[str, Any], emitted: bool) -> DecisionPlan:
-    subject = str(payload.get("title") or title)
-    if kind == d.TicketKind.INGEST and event == d.EventType.USER_DROP:
-        return DecisionPlan(outcome="debrief_broadcast" if emitted else "noted",
-                            summary=f"已收录「{subject}」" + ("并广播面试复盘" if emitted else ""),
-                            next_ticket_status=d.TicketStatus.DELIVERED)
-    if event == d.EventType.INTERVIEW_FEEDBACK:
-        weak_topics = topics(payload)
-        focus = "、".join(weak_topics)
-        if kind == d.TicketKind.LEARNING:
-            study_title = f"{weak_topics[0].split('：', 1)[0][:32]}速通计划"
-            return DecisionPlan(
-                outcome="learning_plan", summary=f"已新增「{study_title}」",
-                attention_kind=d.AttentionKind.DELIVERABLE, attention_title=study_title,
-                attention_prompt=f"复述{focus}涉及的原理，完成一个对照实验，记录结果并重答面试追问。",
-                attention_options=["收到并纳入本周计划"],
-            )
-        return DecisionPlan(outcome="noted", summary=f"已记录复盘「{subject}」，待补强：{focus}")
-    if control == d.OpportunityControl.HUMAN:
-        return DecisionPlan(outcome="human_controlled", summary="本人已接管岗位，消息已记入时间线")
-    if event == d.EventType.JOB_INGESTED:
-        plan = DecisionPlan(outcome="initialized", summary=f"已创建「{title}」委托并拟好首条消息",
-                            outbox_action="initial_outreach", outbox_lane=d.OutboxLane.PROACTIVE,
-                            outbox_message=f"您好，我对 {title} 很感兴趣，期待进一步沟通。")
-    elif event == d.EventType.FOLLOWUP_DUE:
-        plan = DecisionPlan(outcome="followup_sent", summary="已读未回满 24 小时，已安排跟进",
-                            outbox_action="followup_24h", outbox_lane=d.OutboxLane.PROACTIVE,
-                            outbox_message="您好，想跟进一下岗位进展，期待您的反馈。")
-    elif event == d.EventType.HR_MESSAGE:
-        message = str(payload.get("text") or payload.get("message") or "")
-        phrases = ("一周内可到岗", "两周内可到岗", "随时可到岗", "一个月内可到岗")
-        matches = (p for hit in hits for p in phrases if p in hit["content"])
-        availability = next(matches, "到岗时间待确认")
-        plan = DecisionPlan(
-            outcome="silent_reply", summary=f"已查阅履历并拟好回复：{availability}",
-            outbox_action="reply_hr", outbox_message=f"您好，我目前{availability}。",
+def sandbox_proposal(state: ActivationState) -> WorkerProposal:
+    body = state.inbound_text
+    if state.event_type == d.EventType.JOB_INGESTED:
+        return WorkerProposal(
+            summary="已拟好岗位沟通草案", reply_draft=f"想了解一下{state.title}的岗位要求。"
         )
-        meeting = any(word in message for word in INTERVIEW)
-        commitment = any(word in message.lower() for word in COMMITMENT)
-        if commitment:
-            return approval(plan, f"确认承诺回复 · {title}", message,
-                            ["按目标薪资区间回复", "暂不报价，先确认职级", "转由本人接管沟通"])
-        if meeting:
-            slot = slot_of(message)
-            if autonomy != d.AutonomyLevel.L2 or schedule.get("available") is False:
-                confirm = "确认周二 15:00" if slot == "周二 15:00" else "确认预约该时间"
-                return approval(plan, f"确认面试安排 · {title}", message,
-                                [confirm, "建议改约其他时间", "暂不推进该岗位"])
-            plan.outbox_message, plan.summary = "您好，面试时间方便，感谢邀请。", "已确认面试邀请"
+    if state.event_type == d.EventType.FOLLOWUP_DUE:
+        return WorkerProposal(
+            summary="已拟好跟进消息", reply_draft=f"请问{state.title}目前的招聘进展如何？"
+        )
+    if state.event_type == d.EventType.HR_MESSAGE:
+        if state.scheduled_at:
+            return WorkerProposal(
+                summary="收到面试时间",
+                reply_draft=interview_reply(state.scheduled_at),
+            )
+        for fact in personal_facts(state):
+            predicate = fact["predicate"]
+            matches = predicate in body or (predicate == "availability" and "到岗" in body)
+            if matches and isinstance(fact["value"], str) and fact["value"].strip():
+                return WorkerProposal(
+                    summary=f"已根据个人档案拟好{predicate}回复", reply_draft=fact["value"]
+                )
+        return WorkerProposal(summary="来信需要本人答复", need_human=True, question=body)
+    subject = str(state.payload.get("title") or state.title)
+    if (
+        state.event_type == d.EventType.INTERVIEW_FEEDBACK
+        and state.ticket_kind == d.TicketKind.LEARNING
+    ):
+        focus = "、".join(state.payload.get("weak_topics") or [subject])
+        return WorkerProposal(
+            summary=f"练习：{focus}",
+            background_brief=f"重答「{focus}」，用一次实验或项目结果检验答案。",
+        )
+    return WorkerProposal(summary=f"已记录「{subject}」")
+
+
+def decide(
+    state: ActivationState, proposal: WorkerProposal, autonomy: str, control: str
+) -> DecisionPlan:
+    plan = DecisionPlan(outcome="noted", summary=proposal.summary)
+    if state.event_type == d.EventType.USER_DROP:
+        plan.outcome = "debrief_broadcast" if state.weak_topics else "noted"
+        plan.next_ticket_status = d.TicketStatus.DELIVERED
+        return plan
+    if state.event_type == d.EventType.INTERVIEW_FEEDBACK:
+        if state.ticket_kind == d.TicketKind.LEARNING:
+            plan.outcome = "learning_plan"
+            plan.attention_kind = d.AttentionKind.DELIVERABLE
+            plan.attention_title = proposal.summary
+            plan.attention_prompt = proposal.background_brief or proposal.summary
+            plan.attention_options = ["已查看"]
+        return plan
+    if control == d.OpportunityControl.HUMAN:
+        return DecisionPlan(outcome="human_controlled", summary="本人已接管，消息已记入档案")
+    if state.ticket_kind != d.TicketKind.OPPORTUNITY:
+        return plan
+    if state.event_type == d.EventType.HR_MESSAGE:
+        plan.outcome = "silent_reply"
+        plan.outbox_action = "reply_hr"
+    elif state.event_type in (d.EventType.JOB_INGESTED, d.EventType.FOLLOWUP_DUE):
+        plan.outbox_lane = d.OutboxLane.PROACTIVE
+        if state.event_type == d.EventType.JOB_INGESTED:
+            plan.outcome = "initialized"
+            plan.outbox_action = "initial_outreach"
+        else:
+            plan.outcome = "followup_sent"
+            plan.outbox_action = "followup_24h"
     else:
-        return DecisionPlan(outcome="noted", summary=f"已归档「{subject}」上下文")
-    if autonomy == d.AutonomyLevel.L0:
-        return approval(plan, f"确认外发 · {title}", plan.outbox_message or "",
-                        ["确认发送", "暂不发送"])
+        return plan
+    draft = proposal.reply_draft.strip()
+    issue = outward_error(draft, [f["value"] for f in personal_facts(state)])
+    if issue:
+        draft = ""
+        proposal = proposal.model_copy(
+            update={
+                "question": issue,
+                "need_human": True,
+                "suggested_options": [],
+                "background_brief": issue,
+            }
+        )
+    plan.outbox_message = draft
+    text = (state.inbound_text + " " + draft).casefold()
+    commercial = any(term in text for term in SALARY_OFFER)
+    meeting = state.scheduled_at is not None or any(term in text for term in INTERVIEW)
+    ungrounded = draft
+    for fact in personal_facts(state):
+        if isinstance(fact["value"], str) and fact["value"]:
+            ungrounded = ungrounded.replace(fact["value"], "")
+    if state.scheduled_at:
+        plan.interview_at = state.scheduled_at
+        if draft == interview_reply(state.scheduled_at):
+            plan.outbox_action = "confirm_interview"
+            ungrounded = ""
+    consent = ("加班", "搬迁", "出差", "担保", "长期驻场", "接受调岗", "承诺", "保证")
+    promise = any(term in ungrounded for term in PROMISE) or any(term in text for term in consent)
+    appointment_review = meeting and (
+        autonomy != d.AutonomyLevel.L2
+        or not state.schedule.get("available")
+        or plan.outbox_action != "confirm_interview"
+        or any(word in state.inbound_text for word in ("取消", "推迟", "改期", "无法"))
+    )
+    needs_approval = (
+        autonomy == d.AutonomyLevel.L0
+        or commercial
+        or promise
+        or not draft
+        or proposal.need_human
+        or appointment_review
+    )
+    if not needs_approval:
+        return plan
+    plan.outcome = "escalate_attention"
+    plan.requires_approval = True
+    plan.next_ticket_status = d.TicketStatus.WAITING
+    plan.attention_kind = d.AttentionKind.NEED_DECISION
+    plan.attention_title = proposal.question or f"确认回复 · {state.title}"
+    plan.attention_prompt = proposal.question or state.inbound_text or draft
+    options = [option for option in proposal.suggested_options
+               if not outward_error(option, [f["value"] for f in personal_facts(state)])]
+    if state.scheduled_at and state.schedule.get("available"):
+        options.append("确认约面")
+    if draft:
+        options.append("确认发送")
+    options.append("暂不发送")
+    plan.attention_options = list(dict.fromkeys(options))
+    plan.background_brief = {
+        "summary": proposal.background_brief or plan.attention_prompt,
+        "facts": state.context["facts"],
+        "schedule": state.schedule,
+        "sources": [{"id": s["id"], "title": s["title"]} for s in state.context["segments"]],
+    }
     return plan
 
 
-def approved(original: DecisionPlan, decision: str, note: str) -> DecisionPlan:
-    plan = DecisionPlan(outcome="confirm_decision", summary=f"已记录决定「{decision}」")
-    if decision == "转由本人接管沟通" or decision in ("暂不发送", "暂不跟进", "暂缓处理"):
-        return plan
-    if any(word in decision for word in ("暂不推进", "拒绝", "放弃", "取消")):
+def approved(
+    original: DecisionPlan, decision: str, note: str = "", reply_text: str | None = None
+) -> DecisionPlan:
+    plan = DecisionPlan(outcome="confirm_decision", summary="已记录回复决定")
+    if decision in ("暂不推进该岗位", "取消委托", "关闭委托") and not reply_text:
         plan.next_ticket_status = d.TicketStatus.CANCELLED
         return plan
-    if decision.startswith("确认发送") and original.outbox_message:
-        plan.outbox_action, plan.outbox_lane = original.outbox_action, original.outbox_lane
+    if decision in ("暂不发送", "暂不跟进", "暂缓处理", "转由本人接管沟通") and not reply_text:
+        return plan
+    confirm = decision in ("确认发送", "确认执行", "确认约面", "确认预约该时间")
+    if reply_text:
+        plan.outbox_message = reply_text
+    elif decision == "确认约面" and original.interview_at:
+        plan.outbox_message = interview_reply(original.interview_at)
+    elif confirm:
+        if not original.outbox_message:
+            raise ValueError("没有可发送的草案，请填写回复")
         plan.outbox_message = original.outbox_message
     else:
-        plan.outbox_action = "confirm_decision"
-        reply = decision
-        if decision == "确认预约该时间":
-            reply = "您邀请的时间我可以参加面试，感谢安排"
-        elif decision.startswith("确认周"):
-            reply = f"{decision.removeprefix('确认')} 我可以参加面试，感谢安排"
-        plan.outbox_message = f"您好，{reply}。" + (f" {note}" if note else "")
+        plan.outbox_message = decision
+    plan.outbox_action = "confirm_decision"
+    if confirm and original.outbox_action:
+        plan.outbox_action = original.outbox_action
+    if original.interview_at and (
+        decision == "确认约面" or plan.outbox_message == interview_reply(original.interview_at)
+    ):
+        plan.interview_at = original.interview_at
+        plan.outbox_action = "confirm_interview"
+    plan.outbox_lane = original.outbox_lane
     return plan

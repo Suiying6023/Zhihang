@@ -11,7 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.db import GuestTokenRow, utcnow
-from app.domain import AuthMeOut, AuthRole, GuestTokenCreatedOut, GuestTokenView, LoginOut
+from app.domain import (
+    AuthMeOut,
+    AuthRole,
+    GuestQuotaOut,
+    GuestTokenCreatedOut,
+    GuestTokenView,
+    LoginOut,
+)
 
 TAILNET = ip_network("100.64.0.0/10")
 OWNER_TTL = timedelta(days=7)
@@ -52,12 +59,18 @@ async def _guest(session: AsyncSession, token: str) -> GuestTokenRow | None:
     ))
 
 
-async def resolve_auth(request: Request, session: AsyncSession, cfg: Settings) -> AuthMeOut:
-    local = is_local_trusted(request, cfg)
+def request_credential(request: Request, cfg: Settings) -> tuple[str, bool]:
     scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
     explicit = scheme.lower() == "bearer"
     token = bearer.strip() if explicit else request.cookies.get(cfg.auth_cookie_name, "")
+    return token, explicit
+
+
+async def resolve_auth(request: Request, session: AsyncSession, cfg: Settings) -> AuthMeOut:
+    local = is_local_trusted(request, cfg)
+    token, explicit = request_credential(request, cfg)
     role = AuthRole.OWNER if local and not explicit else AuthRole.ANONYMOUS
+    guest_quota = None
     if token:
         role = AuthRole.ANONYMOUS
         parts = token.split(".")
@@ -66,9 +79,14 @@ async def resolve_auth(request: Request, session: AsyncSession, cfg: Settings) -
                 and int(parts[1]) > utcnow().timestamp()
                 and hmac.compare_digest(token.encode(), _owner_token(cfg, int(parts[1])).encode())):
             role = AuthRole.OWNER
-        elif await _guest(session, token):
+        elif guest := await _guest(session, token):
+            request.state.guest_token_id = guest.id
             role = AuthRole.GUEST
-    return AuthMeOut(authenticated=role != AuthRole.ANONYMOUS, role=role, local_trusted=local)
+            guest_quota = GuestQuotaOut(used=guest.llm_calls_used, limit=guest.llm_calls_limit)
+    return AuthMeOut(
+        authenticated=role != AuthRole.ANONYMOUS, role=role, local_trusted=local,
+        guest_quota=guest_quota,
+    )
 
 
 def set_session_cookie(request: Request, response: Response, cfg: Settings,
@@ -94,11 +112,12 @@ async def login(request: Request, response: Response, session: AsyncSession,
 
 
 async def create_guest_token(
-    session: AsyncSession, label: str, ttl_hours: int
+    session: AsyncSession, label: str, ttl_minutes: int, llm_calls_limit: int = 60
 ) -> GuestTokenCreatedOut:
     token = f"zhg_{secrets.token_urlsafe(24)}"
     row = GuestTokenRow(label=label, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                        expires_at=utcnow() + timedelta(hours=ttl_hours))
+                        expires_at=utcnow() + timedelta(minutes=ttl_minutes),
+                        llm_calls_limit=llm_calls_limit)
     session.add(row)
     await session.commit()
     return GuestTokenCreatedOut(**GuestTokenView.model_validate(row).model_dump(), token=token)
