@@ -24,13 +24,15 @@ export function TicketActions({ ticketId, opportunity, onNotice, onChanged }: {
   const run = async (action: () => Promise<unknown>, message: string) => {
     if (busy) return
     setBusy(true)
-    if (opportunity && (message.includes('准备') || message.includes('来信'))) startTask(ticketId, message.includes('准备') ? '正在生成岗前准备' : '正在分析来信并拟定回复')
+    const tracked = opportunity && (message.includes('准备') || message.includes('来信'))
+    if (tracked) startTask(ticketId, message.includes('准备') ? '正在生成岗前准备' : '正在分析来信并拟定回复')
     try {
       await action()
+      if (tracked) finishTask(ticketId)
       onNotice('ok', message)
       onChanged()
     } catch (e) {
-      if (opportunity) finishTask(ticketId)
+      if (tracked) finishTask(ticketId)
       onNotice('error', e instanceof Error ? e.message.slice(0, 140) : '操作失败，请重试')
     } finally {
       setBusy(false)

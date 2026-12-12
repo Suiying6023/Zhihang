@@ -4,9 +4,13 @@ import { GuestDrawer } from './GuestDrawer'
 import { api } from './api'
 import type { AuthMe, Notice } from './types'
 
+const auditHref = typeof window !== 'undefined' && window.location.port === '8782'
+  ? 'http://127.0.0.1:8790/'
+  : '/audit/'
+
 const projects = [
   { href: '#/', name: '职航', description: '个人求职异步工作台', icon: Navigation },
-  { href: '/audit/', name: '差旅报销预审', description: '规则与大模型分层财务初审系统', icon: ReceiptText },
+  { href: auditHref, name: '差旅报销预审', description: '规则与大模型分层财务初审系统', icon: ReceiptText },
 ]
 
 export function PortalView({ me }: { me: AuthMe }) {

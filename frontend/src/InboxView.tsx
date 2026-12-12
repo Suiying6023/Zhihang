@@ -132,6 +132,7 @@ function DecisionCard({
     startTask(item.ticket_id, '正在处理待办')
     try {
       await api.resolve(item.id, body)
+      finishTask(item.ticket_id)
       onResolved()
     } catch (e) {
       finishTask(item.ticket_id)

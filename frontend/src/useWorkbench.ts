@@ -145,7 +145,7 @@ export function useWorkbench() {
             return next
           })
         }
-        if (kind === 'activation' || kind === 'attention' || kind === 'error') finishTask(key)
+        if (kind === 'activation' || kind === 'attention' || kind === 'error' || kind === 'resolved') finishTask(key)
         if (kind !== 'attention' && kind !== 'error' && kind !== 'warning' && kind !== 'blocked') return
         if (typeof data.summary !== 'string' || !data.summary.trim()) return
         const id = ++pulseId.current

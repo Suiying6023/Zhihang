@@ -1,7 +1,7 @@
 /** 提供工作台导航、连接状态、主题切换与账号操作入口。 */
 import {
   Building2, ChartNoAxesColumn, Compass, Inbox, KeyRound, LayoutGrid, LogOut, Moon,
-  Navigation, PenLine, ReceiptText, Sun, TriangleAlert, Waypoints,
+  Navigation, PenLine, Sun, TriangleAlert, Waypoints,
 } from 'lucide-react'
 import type { Role } from './types'
 import type { Link } from './useWorkbench'
@@ -11,7 +11,6 @@ export type View = 'inbox' | 'tickets' | 'companies' | 'drop' | 'facts' | 'logs'
 
 const projectLinks = [
   { href: '#/portal', label: '项目入口', icon: LayoutGrid },
-  { href: '/audit/', label: '差旅预审', icon: ReceiptText },
 ]
 
 interface Props {
